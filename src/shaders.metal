@@ -68,3 +68,272 @@ fragment float4 fragment_flat(
 ) {
     return u.flat_colour;
 }
+
+// the path tracer runs one compute thread per pixel, adding to a running sum while the scene holds still
+
+#include <metal_raytracing>
+using namespace metal::raytracing;
+
+#define MATERIAL_MATTE 0
+#define MATERIAL_PLASTIC 1
+#define MATERIAL_METAL 2
+#define MATERIAL_GLASS 3
+#define MATERIAL_FLOOR 4
+
+constant int MAX_BOUNCES = 8;
+constant int ROULETTE_FROM_BOUNCE = 3;
+constant int MAX_SHADOW_CROSSINGS = 8;
+constant float MIN_SURVIVAL = 0.05;
+constant float RAY_OFFSET = 0.0005;
+constant float FAR_DISTANCE = 1.0e6;
+constant float GLASS_INDEX = 1.5;
+constant float PLASTIC_REFLECTANCE = 0.04;
+constant float PLASTIC_ROUGHNESS = 0.04;
+constant float METAL_ROUGHNESS = 0.18;
+constant float GRID_HALF_WIDTH = 0.015;
+// light arriving from the whole sun on a surface facing it, so its size changes only how soft shadows are
+constant float SUN_IRRADIANCE = 4.0;
+constant float SAMPLE_CLAMP = 16.0;
+constant float3 SKY_ZENITH = float3(0.30, 0.36, 0.45);
+constant float3 SKY_HORIZON = float3(0.55, 0.55, 0.55);
+constant float3 SKY_GROUND = float3(0.06, 0.06, 0.06);
+constant float PI_F = 3.14159265;
+
+// one traced instance, laid out to match trace_instance in src/renderer.m
+struct trace_instance {
+    float4 normal_columns[3];
+    float4 camera_to_object_rows[3];
+    float4 albedo;
+    float4 grid;
+    uint material;
+    uint padding;
+    const device packed_float3 *face_normals;
+};
+
+// per-frame values, laid out to match trace_frame in src/renderer.m
+struct trace_frame {
+    float4 light_camera;
+    float4 up_camera;
+    float2 pixel_to_camera;
+    uint2 size;
+    uint sample_index;
+    uint sample_count;
+    float2 padding;
+};
+
+// returns a well-mixed hash of v, after the pcg hash in jarzynski and olano 2020
+static uint hash_pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// returns a uniform random number in [0, 1) and advances the seed
+static float random_unit(thread uint &seed) {
+    seed = hash_pcg(seed);
+    return float(seed) * (1.0 / 4294967296.0);
+}
+
+// returns two unit vectors that complete n to a right-handed basis, after duff et al. 2017
+static void basis_around(float3 n, thread float3 &tangent, thread float3 &bitangent) {
+    float sign = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (sign + n.z);
+    float b = n.x * n.y * a;
+    tangent = float3(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    bitangent = float3(b, sign + n.y * n.y * a, -n.y);
+}
+
+// returns a cosine-weighted direction about n
+static float3 sample_cosine(float3 n, thread uint &seed) {
+    float r = sqrt(random_unit(seed));
+    float phi = 2.0 * PI_F * random_unit(seed);
+    float3 t, b;
+    basis_around(n, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - r * r)));
+}
+
+// returns a uniform direction inside the cone of the given cosine about axis
+static float3 sample_cone(float3 axis, float cos_max, thread uint &seed) {
+    float cos_theta = mix(cos_max, 1.0, random_unit(seed));
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    float phi = 2.0 * PI_F * random_unit(seed);
+    float3 t, b;
+    basis_around(axis, t, b);
+    return normalize(t * (sin_theta * cos(phi)) + b * (sin_theta * sin(phi)) + axis * cos_theta);
+}
+
+// returns a uniform point inside the unit sphere
+static float3 sample_ball(thread uint &seed) {
+    float3 p = float3(random_unit(seed), random_unit(seed), random_unit(seed)) * 2.0 - 1.0;
+    return p * (pow(random_unit(seed), 1.0 / 3.0) / max(length(p), 1.0e-6));
+}
+
+// returns schlick's fresnel reflectance for normal-incidence reflectance f0
+static float fresnel_schlick(float cos_theta, float f0) {
+    float m = 1.0 - cos_theta;
+    return f0 + (1.0 - f0) * m * m * m * m * m;
+}
+
+// returns the sky seen along a camera-space direction, without the sun
+static float3 sky_radiance(float3 direction, float3 up) {
+    float height = dot(direction, up);
+    if (height < 0.0) return mix(SKY_HORIZON, SKY_GROUND, smoothstep(0.0, 0.25, -height));
+    return mix(SKY_HORIZON, SKY_ZENITH, smoothstep(0.0, 0.6, height));
+}
+
+// returns how much light from origin reaches the light along direction, with glass passing a tinted share
+static float3 light_transmittance(float3 origin, float3 direction, float distance, instance_acceleration_structure scene, constant trace_instance *instances) {
+    intersector<triangle_data, instancing> shadow;
+    shadow.assume_geometry_type(geometry_type::triangle);
+    shadow.force_opacity(forced_opacity::opaque);
+    float3 transmittance = float3(1.0);
+    ray r(origin, direction, RAY_OFFSET, distance);
+    for (int i = 0; i < MAX_SHADOW_CROSSINGS; i++) {
+        auto hit = shadow.intersect(r, scene);
+        if (hit.type == intersection_type::none) return transmittance;
+        constant trace_instance &instance = instances[hit.instance_id];
+        if (instance.material != MATERIAL_GLASS) return float3(0.0);
+        // light only enters a glass model through its tint, so each surface crossed keeps the tinted share
+        transmittance *= sqrt(instance.albedo.rgb) * (1.0 - PLASTIC_REFLECTANCE);
+        r.min_distance = hit.distance + RAY_OFFSET;
+    }
+    return float3(0.0);
+}
+
+// returns the light carried back along one camera ray through a jittered point of the pixel
+static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trace_instance *instances, instance_acceleration_structure scene, thread uint &seed) {
+    // the jitter spreads samples over the pixel, which smooths edges as they add up
+    float2 ndc = float2(
+        (float(pixel.x) + random_unit(seed)) / float(frame.size.x) * 2.0 - 1.0,
+        1.0 - (float(pixel.y) + random_unit(seed)) / float(frame.size.y) * 2.0
+    );
+    float3 origin = float3(0.0);
+    float3 direction = normalize(float3(ndc * frame.pixel_to_camera, 1.0));
+    float3 up = frame.up_camera.xyz;
+    float3 light = frame.light_camera.xyz;
+    float cos_light = frame.light_camera.w;
+    float sun_radiance = SUN_IRRADIANCE / (2.0 * PI_F * (1.0 - cos_light));
+
+    intersector<triangle_data, instancing> closest;
+    closest.assume_geometry_type(geometry_type::triangle);
+    closest.force_opacity(forced_opacity::opaque);
+
+    float3 radiance = float3(0.0);
+    float3 throughput = float3(1.0);
+    // diffuse hits sample the sun directly through any glass, so after one only a mirror bounce may find it again
+    bool sun_visible = true;
+
+    for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
+        auto hit = closest.intersect(ray(origin, direction, bounce == 0 ? 0.0 : RAY_OFFSET, FAR_DISTANCE), scene);
+        if (hit.type == intersection_type::none) {
+            radiance += throughput * sky_radiance(direction, up);
+            if (sun_visible && dot(direction, normalize(light - origin)) >= cos_light) radiance += throughput * sun_radiance;
+            break;
+        }
+
+        constant trace_instance &instance = instances[hit.instance_id];
+        float3 object_normal = float3(instance.face_normals[hit.primitive_id]);
+        float3 normal = normalize(
+            instance.normal_columns[0].xyz * object_normal.x
+            + instance.normal_columns[1].xyz * object_normal.y
+            + instance.normal_columns[2].xyz * object_normal.z
+        );
+        float3 position = origin + direction * hit.distance;
+        bool entering = dot(direction, normal) < 0.0;
+        float3 facing = entering ? normal : -normal;
+        float3 albedo = instance.albedo.rgb;
+
+        if (instance.material == MATERIAL_GLASS) {
+            float eta = entering ? 1.0 / GLASS_INDEX : GLASS_INDEX;
+            float cos_in = min(1.0, dot(-direction, facing));
+            float3 refracted = refract(direction, facing, eta);
+            float reflectance = length_squared(refracted) == 0.0 ? 1.0 : fresnel_schlick(cos_in, PLASTIC_REFLECTANCE);
+            if (random_unit(seed) < reflectance) {
+                direction = reflect(direction, facing);
+            } else {
+                direction = normalize(refracted);
+                if (entering) throughput *= albedo;
+            }
+            origin = position;
+            continue;
+        }
+
+        if (instance.material == MATERIAL_METAL) {
+            direction = normalize(reflect(direction, facing) + sample_ball(seed) * METAL_ROUGHNESS);
+            if (dot(direction, facing) <= 0.0) break;
+            throughput *= albedo;
+            origin = position;
+            sun_visible = true;
+            continue;
+        }
+
+        if (instance.material == MATERIAL_PLASTIC) {
+            float reflectance = fresnel_schlick(max(0.0, dot(-direction, facing)), PLASTIC_REFLECTANCE);
+            if (random_unit(seed) < reflectance) {
+                direction = normalize(reflect(direction, facing) + sample_ball(seed) * PLASTIC_ROUGHNESS);
+                if (dot(direction, facing) <= 0.0) break;
+                origin = position;
+                sun_visible = true;
+                continue;
+            }
+        }
+
+        if (instance.material == MATERIAL_FLOOR && instance.grid.w > 0.0) {
+            float3 object_position = float3(
+                dot(instance.camera_to_object_rows[0], float4(position, 1.0)),
+                dot(instance.camera_to_object_rows[1], float4(position, 1.0)),
+                dot(instance.camera_to_object_rows[2], float4(position, 1.0))
+            );
+            float2 cell = fract(object_position.xz / instance.grid.w + 0.5) - 0.5;
+            if (any(abs(cell) < GRID_HALF_WIDTH)) albedo = instance.grid.rgb;
+        }
+
+        // diffuse: sample the sun directly, then bounce in a cosine-weighted direction
+        float3 to_light = normalize(light - position);
+        float3 sun_direction = sample_cone(to_light, cos_light, seed);
+        float cos_sun = dot(sun_direction, facing);
+        if (cos_sun > 0.0) {
+            float3 visible = light_transmittance(position, sun_direction, length(light - position), scene, instances);
+            radiance += throughput * albedo * visible * (SUN_IRRADIANCE * cos_sun / PI_F);
+        }
+        throughput *= albedo;
+        direction = sample_cosine(facing, seed);
+        origin = position;
+        sun_visible = false;
+
+        if (bounce >= ROULETTE_FROM_BOUNCE) {
+            float survival = max(MIN_SURVIVAL, min(1.0, max(throughput.r, max(throughput.g, throughput.b))));
+            if (random_unit(seed) >= survival) break;
+            throughput /= survival;
+        }
+    }
+
+    // rare paths that find the sun through glass are clamped, so one sample cannot leave a bright speck
+    return min(radiance, float3(SAMPLE_CLAMP));
+}
+
+// adds the frame's samples for one pixel to its running sum and writes the tone-mapped average
+kernel void trace_kernel(
+    uint2 pixel [[thread_position_in_grid]],
+    constant trace_frame &frame [[buffer(0)]],
+    constant trace_instance *instances [[buffer(1)]],
+    instance_acceleration_structure scene [[buffer(2)]],
+    texture2d<float, access::read_write> sum [[texture(0)]],
+    texture2d<float, access::write> output [[texture(1)]]
+) {
+    if (pixel.x >= frame.size.x || pixel.y >= frame.size.y) return;
+
+    float4 total = frame.sample_index == 0 ? float4(0.0) : sum.read(pixel);
+    uint pixel_seed = hash_pcg(pixel.x + frame.size.x * pixel.y);
+    for (uint i = 0; i < frame.sample_count; i++) {
+        uint seed = pixel_seed ^ hash_pcg(frame.sample_index + i);
+        total += float4(trace_path(pixel, frame, instances, scene, seed), 1.0);
+    }
+    sum.write(total, pixel);
+
+    // filmic curve after narkowicz 2015, then the srgb transfer the unorm drawable expects
+    float3 x = total.rgb / total.w;
+    float3 mapped = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    float3 encoded = select(1.055 * pow(mapped, 1.0 / 2.4) - 0.055, mapped * 12.92, mapped <= 0.0031308);
+    output.write(float4(encoded, 1.0), pixel);
+}

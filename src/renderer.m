@@ -8,6 +8,7 @@
 #import <AppKit/AppKit.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 #define DEFAULT_FPS_VALUE 60.0
@@ -32,11 +33,27 @@
 #define BGRA_GREEN 1
 #define BGRA_BLUE 0
 #define SHADER_LIBRARY_PATH "graphix.metallib"
+#define MAX_TRACE_INSTANCES 8
+#define TRACE_SAMPLES_PER_FRAME 4
+#define TRACE_THREADGROUP_SIDE 8
+#define TRACE_MATERIAL_FLOOR 4
+#define TRACE_LIGHT_HALF_ANGLE_RADIANS 0.05f
+#define TRACE_INSTANCE_MASK 0xFF
+#define SRGB_LINEAR_LIMIT 0.04045f
+#define SRGB_LINEAR_SLOPE 12.92f
+#define SRGB_OFFSET 0.055f
+#define SRGB_SCALE 1.055f
+#define SRGB_EXPONENT 2.4f
 
 // buffer slots shared with src/shaders.metal
 #define VERTEX_POSITIONS_SLOT 0
 #define DRAW_UNIFORMS_SLOT 1
 #define FACE_NORMALS_SLOT 0
+#define TRACE_FRAME_SLOT 0
+#define TRACE_INSTANCES_SLOT 1
+#define TRACE_SCENE_SLOT 2
+#define TRACE_SUM_TEXTURE_SLOT 0
+#define TRACE_OUTPUT_TEXTURE_SLOT 1
 
 static const float RENDER_NEAR_DEPTH = 0.05f;
 static const float RENDER_FAR_DEPTH = 200.0f;
@@ -60,13 +77,46 @@ typedef struct {
     float padding[2];
 } draw_uniforms;
 
-// one uploaded mesh: shared positions with triangle and line index lists
+// one traced instance, laid out to match trace_instance in src/shaders.metal
+typedef struct {
+    float normal_columns[3][4];
+    float camera_to_object_rows[3][4];
+    float albedo[4];
+    float grid[4];
+    uint32_t material;
+    uint32_t padding;
+    uint64_t face_normals;
+} trace_instance;
+
+// per-frame values, laid out to match trace_frame in src/shaders.metal
+typedef struct {
+    float light_camera[4];
+    float up_camera[4];
+    float pixel_to_camera[2];
+    uint32_t size[2];
+    uint32_t sample_index;
+    uint32_t sample_count;
+    float padding[2];
+} trace_frame;
+
+// everything a traced frame depends on, so an unchanged scene keeps adding to the same image
+typedef struct {
+    trace_instance instances[MAX_TRACE_INSTANCES];
+    MTLPackedFloat4x3 transforms[MAX_TRACE_INSTANCES];
+    int mesh_ids[MAX_TRACE_INSTANCES];
+    int instance_count;
+    float light_camera[3];
+    float up_camera[3];
+} trace_scene;
+
+// one uploaded mesh: shared positions with triangle and line index lists, and its ray tracing structure once traced
 @interface gpu_mesh : NSObject {
 @public
     id<MTLBuffer> positions;
     id<MTLBuffer> triangle_indices;
     id<MTLBuffer> face_normals;
     id<MTLBuffer> line_indices;
+    id<MTLAccelerationStructure> acceleration;
     NSUInteger triangle_index_count;
     NSUInteger line_index_count;
 }
@@ -95,6 +145,20 @@ static id<MTLDepthStencilState> depth_write_state = nil;
 static id<MTLDepthStencilState> shadow_state = nil;
 static id<MTLTexture> depth_stencil_texture = nil;
 static NSMutableArray<id> *meshes = nil;
+
+// path tracing state: the scene being gathered this frame, the last traced one and its running sum
+static id<MTLComputePipelineState> trace_pipeline = nil;
+static id<MTLTexture> trace_sum_texture = nil;
+static trace_scene trace_pending;
+static trace_scene trace_previous;
+static uint32_t trace_sample_index = 0;
+
+// the instance structure is rebuilt each frame, so each frame in flight gets its own copy
+static id<MTLBuffer> trace_descriptor_buffers[MAX_DRAWABLES_IN_FLIGHT];
+static id<MTLAccelerationStructure> trace_scenes[MAX_DRAWABLES_IN_FLIGHT];
+static id<MTLBuffer> trace_scratch_buffers[MAX_DRAWABLES_IN_FLIGHT];
+static int trace_slot = 0;
+static dispatch_semaphore_t trace_slots_free = nil;
 
 // the frame being built between fill_background and update_display
 static id<CAMetalDrawable> frame_drawable = nil;
@@ -153,6 +217,15 @@ static int create_render_state(void) {
 
     if (!depth_write_state || !shadow_state) {
         fprintf(stderr, "error: could not create depth and stencil states\n");
+        return 0;
+    }
+
+    // without ray tracing support the raster views still work, so only tracing reports the gap
+    if (!device.supportsRaytracing) return 1;
+    id<MTLFunction> trace_function = [library newFunctionWithName:@"trace_kernel"];
+    trace_pipeline = trace_function ? [device newComputePipelineStateWithFunction:trace_function error:&error] : nil;
+    if (!trace_pipeline) {
+        fprintf(stderr, "error: could not create the trace pipeline: %s\n", error ? error.localizedDescription.UTF8String : "no trace_kernel");
         return 0;
     }
     return 1;
@@ -243,6 +316,25 @@ int init_renderer(int width, int height, const char *title) {
 
         if (!create_render_state()) return 0;
 
+        MTLTextureDescriptor *sum = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+            width:(NSUInteger)framebuffer_width height:(NSUInteger)framebuffer_height mipmapped:NO];
+        sum.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        sum.storageMode = MTLStorageModePrivate;
+        trace_sum_texture = [device newTextureWithDescriptor:sum];
+        trace_slots_free = dispatch_semaphore_create(MAX_DRAWABLES_IN_FLIGHT);
+        if (!trace_sum_texture || !trace_slots_free) {
+            fprintf(stderr, "error: could not create a %dx%d trace buffer\n", framebuffer_width, framebuffer_height);
+            return 0;
+        }
+        for (int i = 0; i < MAX_DRAWABLES_IN_FLIGHT; i++) {
+            trace_descriptor_buffers[i] = [device newBufferWithLength:MAX_TRACE_INSTANCES * sizeof(MTLAccelerationStructureInstanceDescriptor)
+                options:MTLResourceStorageModeShared];
+            if (!trace_descriptor_buffers[i]) {
+                fprintf(stderr, "error: could not create trace instance buffers\n");
+                return 0;
+            }
+        }
+
         // set scroll callback for camera zoom
         glfwSetScrollCallback(screen, scroll_callback);
 
@@ -272,6 +364,14 @@ void quit_renderer(void) {
         depth_write_state = nil;
         shadow_state = nil;
         depth_stencil_texture = nil;
+        trace_pipeline = nil;
+        trace_sum_texture = nil;
+        for (int i = 0; i < MAX_DRAWABLES_IN_FLIGHT; i++) {
+            trace_descriptor_buffers[i] = nil;
+            trace_scenes[i] = nil;
+            trace_scratch_buffers[i] = nil;
+        }
+        trace_slots_free = nil;
         metal_layer = nil;
         queue = nil;
         device = nil;
@@ -652,5 +752,221 @@ void update_display(void) {
             snprintf(title, sizeof(title), "FPS: %.0f", current_fps);
             glfwSetWindowTitle(screen, title); // write fps to title bar
         }
+    }
+}
+
+// returns the linear value of one 0-255 srgb colour component
+static float srgb_to_linear(int component) {
+    float c = component / COLOUR_MAX_COMPONENT;
+    if (c <= SRGB_LINEAR_LIMIT) return c / SRGB_LINEAR_SLOPE;
+    return powf((c + SRGB_OFFSET) / SRGB_SCALE, SRGB_EXPONENT);
+}
+
+// adds one instance of a mesh to the scene being traced this frame, from a row-major rigid model_to_camera matrix
+static trace_instance *add_trace_instance(int mesh_id, const float *model_to_camera, int r, int g, int b) {
+    if (!mesh_for_id(mesh_id) || !model_to_camera) return NULL;
+    if (trace_pending.instance_count >= MAX_TRACE_INSTANCES) {
+        fprintf(stderr, "error: more than %d traced instances in one frame\n", MAX_TRACE_INSTANCES);
+        return NULL;
+    }
+    int index = trace_pending.instance_count++;
+    trace_instance *instance = &trace_pending.instances[index];
+    MTLPackedFloat4x3 *transform = &trace_pending.transforms[index];
+    memset(instance, 0, sizeof(*instance));
+    memset(transform, 0, sizeof(*transform));
+    trace_pending.mesh_ids[index] = mesh_id;
+
+    for (int column = 0; column < 4; column++) {
+        transform->columns[column].x = model_to_camera[0 * 4 + column];
+        transform->columns[column].y = model_to_camera[1 * 4 + column];
+        transform->columns[column].z = model_to_camera[2 * 4 + column];
+    }
+    // the transforms are rigid, so the rotation turns normals and its transpose undoes it
+    for (int i = 0; i < 3; i++) {
+        float undo_translation = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            instance->normal_columns[i][k] = model_to_camera[k * 4 + i];
+            instance->camera_to_object_rows[i][k] = model_to_camera[k * 4 + i];
+            undo_translation -= model_to_camera[k * 4 + i] * model_to_camera[k * 4 + 3];
+        }
+        instance->camera_to_object_rows[i][3] = undo_translation;
+    }
+    instance->albedo[0] = srgb_to_linear(r);
+    instance->albedo[1] = srgb_to_linear(g);
+    instance->albedo[2] = srgb_to_linear(b);
+    instance->albedo[3] = OPAQUE_ALPHA;
+    return instance;
+}
+
+// adds a mesh in one material and srgb colour to the scene traced this frame
+void renderer_trace_mesh(int mesh_id, const float *model_to_camera, int material, int r, int g, int b) {
+    if (material < 0 || material >= RENDERER_MATERIAL_COUNT) return;
+    trace_instance *instance = add_trace_instance(mesh_id, model_to_camera, r, g, b);
+    if (instance) instance->material = (uint32_t)material;
+}
+
+// adds a floor mesh, with grid lines every grid_spacing along world x and z, to the scene traced this frame
+void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b) {
+    trace_instance *instance = add_trace_instance(mesh_id, world_to_camera, r, g, b);
+    if (!instance) return;
+    instance->material = TRACE_MATERIAL_FLOOR;
+    instance->grid[0] = srgb_to_linear(grid_r);
+    instance->grid[1] = srgb_to_linear(grid_g);
+    instance->grid[2] = srgb_to_linear(grid_b);
+    instance->grid[3] = grid_spacing;
+}
+
+// builds a ray tracing structure on the gpu and waits for it, or returns nil with a message
+static id<MTLAccelerationStructure> build_acceleration_structure(MTLAccelerationStructureDescriptor *descriptor) {
+    MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:descriptor];
+    id<MTLAccelerationStructure> structure = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [device newBufferWithLength:MAX(sizes.buildScratchBufferSize, 1) options:MTLResourceStorageModePrivate];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    if (!structure || !scratch || !commands) {
+        fprintf(stderr, "error: could not allocate a %lu byte ray tracing structure\n", (unsigned long)sizes.accelerationStructureSize);
+        return nil;
+    }
+    id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
+    [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "error: building a ray tracing structure failed: %s\n", commands.error.localizedDescription.UTF8String);
+        return nil;
+    }
+    return structure;
+}
+
+// returns the mesh's ray tracing structure, building it the first time the mesh is traced
+static id<MTLAccelerationStructure> mesh_acceleration(gpu_mesh *mesh) {
+    if (mesh->acceleration) return mesh->acceleration;
+    MTLAccelerationStructureTriangleGeometryDescriptor *geometry = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = mesh->positions;
+    geometry.vertexStride = RGB_COMPONENT_COUNT * sizeof(float);
+    geometry.indexBuffer = mesh->triangle_indices;
+    geometry.indexType = MTLIndexTypeUInt32;
+    geometry.triangleCount = mesh->triangle_index_count / TRIANGLE_VERTEX_COUNT;
+    geometry.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor *descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    descriptor.geometryDescriptors = @[geometry];
+    mesh->acceleration = build_acceleration_structure(descriptor);
+    return mesh->acceleration;
+}
+
+// traces the scene gathered since the last call into the frame, lit by a small sun at the camera-space light position
+int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z) {
+    @autoreleasepool {
+        trace_scene scene = trace_pending;
+        trace_pending.instance_count = 0;
+        if (!trace_pipeline) {
+            fprintf(stderr, "error: this gpu has no metal ray tracing\n");
+            return -1;
+        }
+        if (!frame_commands || frame_committed || scene.instance_count == 0) return 0;
+
+        // unused slots stay zero so the scene compares by its bytes
+        memset(&scene.instances[scene.instance_count], 0, sizeof(trace_instance) * (size_t)(MAX_TRACE_INSTANCES - scene.instance_count));
+        memset(&scene.transforms[scene.instance_count], 0, sizeof(MTLPackedFloat4x3) * (size_t)(MAX_TRACE_INSTANCES - scene.instance_count));
+        memset(&scene.mesh_ids[scene.instance_count], 0, sizeof(int) * (size_t)(MAX_TRACE_INSTANCES - scene.instance_count));
+        scene.light_camera[0] = light_camera_x;
+        scene.light_camera[1] = light_camera_y;
+        scene.light_camera[2] = light_camera_z;
+        scene.up_camera[0] = up_camera_x;
+        scene.up_camera[1] = up_camera_y;
+        scene.up_camera[2] = up_camera_z;
+
+        NSMutableArray<id<MTLAccelerationStructure>> *structures = [NSMutableArray arrayWithCapacity:(NSUInteger)scene.instance_count];
+        NSMutableArray<id<MTLBuffer>> *normal_buffers = [NSMutableArray arrayWithCapacity:(NSUInteger)scene.instance_count];
+        for (int i = 0; i < scene.instance_count; i++) {
+            gpu_mesh *mesh = mesh_for_id(scene.mesh_ids[i]);
+            id<MTLAccelerationStructure> structure = mesh ? mesh_acceleration(mesh) : nil;
+            if (!structure) return -1;
+            scene.instances[i].face_normals = mesh->face_normals.gpuAddress;
+            [structures addObject:structure];
+            [normal_buffers addObject:mesh->face_normals];
+        }
+
+        if (memcmp(&scene, &trace_previous, sizeof(scene)) != 0) trace_sample_index = 0;
+        trace_previous = scene;
+
+        dispatch_semaphore_wait(trace_slots_free, DISPATCH_TIME_FOREVER);
+        trace_slot = (trace_slot + 1) % MAX_DRAWABLES_IN_FLIGHT;
+        id<MTLBuffer> descriptor_buffer = trace_descriptor_buffers[trace_slot];
+        MTLAccelerationStructureInstanceDescriptor *descriptors = descriptor_buffer.contents;
+        for (int i = 0; i < scene.instance_count; i++) {
+            descriptors[i] = (MTLAccelerationStructureInstanceDescriptor){0};
+            descriptors[i].transformationMatrix = scene.transforms[i];
+            descriptors[i].options = MTLAccelerationStructureInstanceOptionOpaque;
+            descriptors[i].mask = TRACE_INSTANCE_MASK;
+            descriptors[i].accelerationStructureIndex = (uint32_t)i;
+        }
+
+        MTLInstanceAccelerationStructureDescriptor *scene_descriptor = [MTLInstanceAccelerationStructureDescriptor descriptor];
+        scene_descriptor.instancedAccelerationStructures = structures;
+        scene_descriptor.instanceCount = (NSUInteger)scene.instance_count;
+        scene_descriptor.instanceDescriptorBuffer = descriptor_buffer;
+        scene_descriptor.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:scene_descriptor];
+        // the slot's structure only grows, so a steady scene allocates nothing per frame
+        if (!trace_scenes[trace_slot] || trace_scenes[trace_slot].size < sizes.accelerationStructureSize) {
+            trace_scenes[trace_slot] = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        }
+        if (!trace_scratch_buffers[trace_slot] || trace_scratch_buffers[trace_slot].length < sizes.buildScratchBufferSize) {
+            trace_scratch_buffers[trace_slot] = [device newBufferWithLength:MAX(sizes.buildScratchBufferSize, 1) options:MTLResourceStorageModePrivate];
+        }
+        if (!trace_scenes[trace_slot] || !trace_scratch_buffers[trace_slot]) {
+            dispatch_semaphore_signal(trace_slots_free);
+            fprintf(stderr, "error: could not allocate the traced scene structure\n");
+            return -1;
+        }
+        dispatch_semaphore_t slots_free = trace_slots_free;
+        [frame_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            dispatch_semaphore_signal(slots_free);
+        }];
+
+        // the trace covers every pixel, so the background clear's encoder ends without drawing
+        [frame_encoder endEncoding];
+        frame_encoder = nil;
+
+        id<MTLAccelerationStructureCommandEncoder> build = [frame_commands accelerationStructureCommandEncoder];
+        [build buildAccelerationStructure:trace_scenes[trace_slot] descriptor:scene_descriptor scratchBuffer:trace_scratch_buffers[trace_slot] scratchBufferOffset:0];
+        [build endEncoding];
+
+        id<MTLTexture> output = frame_drawable.texture;
+        trace_frame frame = {0};
+        frame.light_camera[0] = light_camera_x;
+        frame.light_camera[1] = light_camera_y;
+        frame.light_camera[2] = light_camera_z;
+        frame.light_camera[3] = cosf(TRACE_LIGHT_HALF_ANGLE_RADIANS);
+        frame.up_camera[0] = up_camera_x;
+        frame.up_camera[1] = up_camera_y;
+        frame.up_camera[2] = up_camera_z;
+        frame.pixel_to_camera[0] = screen_width * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
+        frame.pixel_to_camera[1] = screen_height * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
+        frame.size[0] = (uint32_t)output.width;
+        frame.size[1] = (uint32_t)output.height;
+        frame.sample_index = trace_sample_index;
+        frame.sample_count = TRACE_SAMPLES_PER_FRAME;
+
+        id<MTLComputeCommandEncoder> trace = [frame_commands computeCommandEncoder];
+        [trace setComputePipelineState:trace_pipeline];
+        [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
+        [trace setBytes:scene.instances length:sizeof(trace_instance) * (size_t)scene.instance_count atIndex:TRACE_INSTANCES_SLOT];
+        [trace setAccelerationStructure:trace_scenes[trace_slot] atBufferIndex:TRACE_SCENE_SLOT];
+        // the scene reaches the mesh structures and normals only through addresses, so they must be made resident here
+        for (NSUInteger i = 0; i < structures.count; i++) {
+            [trace useResource:structures[i] usage:MTLResourceUsageRead];
+            [trace useResource:normal_buffers[i] usage:MTLResourceUsageRead];
+        }
+        [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
+        [trace setTexture:output atIndex:TRACE_OUTPUT_TEXTURE_SLOT];
+        [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1)
+            threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
+        [trace endEncoding];
+
+        trace_sample_index += TRACE_SAMPLES_PER_FRAME;
+        return (int)trace_sample_index;
     }
 }

@@ -42,6 +42,17 @@ void renderer_draw_mesh(
 );
 void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha);
 
+// path-traced surface materials, matched by src/shaders.metal
+#define RENDERER_MATERIAL_MATTE 0
+#define RENDERER_MATERIAL_PLASTIC 1
+#define RENDERER_MATERIAL_METAL 2
+#define RENDERER_MATERIAL_GLASS 3
+#define RENDERER_MATERIAL_COUNT 4
+
+void renderer_trace_mesh(int mesh_id, const float *model_to_camera, int material, int r, int g, int b);
+void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b);
+int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z);
+
 // frame functions
 void fill_background(int r, int g, int b);
 void update_display(void);

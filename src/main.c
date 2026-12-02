@@ -6,7 +6,9 @@
 #include "floor.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
+#include <limits.h>
 #include <GLFW/glfw3.h>
 
 #define WINDOW_WIDTH 600
@@ -26,6 +28,9 @@
 #define BENCH_FRAMES 1000
 #define MS_PER_SECOND 1000.0
 #define DROP_ENV_VAR "GRAPHIX_DROP_SECONDS"
+#define TRACE_SAMPLES_ENV_VAR "GRAPHIX_TRACE_SAMPLES"
+#define MATERIAL_ENV_VAR "GRAPHIX_MATERIAL"
+#define COLOUR_ENV_VAR "GRAPHIX_COLOUR"
 
 #define PI 3.14159265359f
 #define TAU (2.0f * PI)
@@ -73,6 +78,29 @@ static const int FACE_BASE_RGB[3] = {200, 200, 200};
 static const int FLOOR_RGB[3] = {60, 60, 60};
 static const int GRID_RGB[3] = {110, 110, 110};
 
+static const char *const MATERIAL_NAMES[RENDERER_MATERIAL_COUNT] = {"matte", "plastic", "metal", "glass"};
+
+// a named model colour the c key steps through when tracing
+typedef struct {
+    const char *name;
+    int rgb[3];
+} colour_preset;
+
+static const colour_preset COLOUR_PRESETS[] = {
+    {"grey", {200, 200, 200}},
+    {"red", {200, 40, 40}},
+    {"blue", {40, 90, 200}},
+    {"gold", {230, 170, 60}},
+    {"green", {50, 170, 90}}
+};
+#define COLOUR_PRESET_COUNT ((int)(sizeof(COLOUR_PRESETS) / sizeof(COLOUR_PRESETS[0])))
+
+// how the model looks when path traced
+typedef struct {
+    int material;
+    int colour;
+} trace_look;
+
 static const point WORLD_UP = {0.0f, 1.0f, 0.0f, 0.0f};
 static const point FORWARD_FALLBACK = {0.0f, 0.0f, 1.0f, 0.0f};
 static const point RIGHT_FALLBACK = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -87,6 +115,7 @@ typedef struct {
     int shadow_mesh_id;
     mat4 shadow_matrix;
     float shadow_alpha;
+    float grid_spacing;
 } drop_stage;
 
 // draws frame number frame of a recording described by context
@@ -140,15 +169,17 @@ static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_
     );
 }
 
-// clears the frame and draws one mesh with the given model matrix from the given camera, on the drop stage if one is given
-static void draw_scene(
+// clears the frame and draws one mesh with the given model matrix from the given camera, on the drop stage if one is given;
+// with a trace look the shaded view is path traced, and the return is the samples per pixel so far, or -1 on failure
+static int draw_scene(
     int gpu_mesh_id,
     int wireframe,
     const mat4 *model_matrix,
     point camera_position,
     point camera_forward,
     point light_world_position,
-    const drop_stage *stage
+    const drop_stage *stage,
+    const trace_look *look
 ) {
     // wipe previous frame with solid colour
     fill_background(BACKGROUND_RGB[0], BACKGROUND_RGB[1], BACKGROUND_RGB[2]);
@@ -170,6 +201,25 @@ static void draw_scene(
         view_matrix.m[3][0] * light_world_position.x + view_matrix.m[3][1] * light_world_position.y + view_matrix.m[3][2] * light_world_position.z + view_matrix.m[3][3] * light_world_position.w
     };
 
+    if (look && !wireframe) {
+        float view_array[MODEL_TO_CAMERA_ARRAY_SIZE];
+        float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
+        mat4_to_array(&view_matrix, view_array);
+        mat4_to_array(&model_to_camera, model_to_camera_array);
+        // traced light and shadows come from the scene itself, so the planar shadow is left out
+        if (stage) {
+            renderer_trace_floor(stage->floor_mesh_id, view_array, stage->grid_spacing,
+                FLOOR_RGB[0], FLOOR_RGB[1], FLOOR_RGB[2], GRID_RGB[0], GRID_RGB[1], GRID_RGB[2]);
+        }
+        const int *rgb = COLOUR_PRESETS[look->colour].rgb;
+        renderer_trace_mesh(gpu_mesh_id, model_to_camera_array, look->material, rgb[0], rgb[1], rgb[2]);
+        // the view matrix has no scale, so its second column is world up seen from the camera
+        return renderer_trace_frame(
+            light_camera_position.x, light_camera_position.y, light_camera_position.z,
+            view_matrix.m[0][1], view_matrix.m[1][1], view_matrix.m[2][1]
+        );
+    }
+
     // the floor sits in world space, so the view matrix alone takes it to the camera
     if (stage) {
         if (!wireframe) draw_mesh_with(stage->floor_mesh_id, 0, &view_matrix, light_camera_position, FLOOR_RGB, GRID_RGB);
@@ -186,6 +236,7 @@ static void draw_scene(
         mat4_to_array(&shadow_to_camera, shadow_to_camera_array);
         renderer_draw_shadow(stage->shadow_mesh_id, shadow_to_camera_array, stage->shadow_alpha);
     }
+    return 0;
 }
 
 // returns the greatest common divisor of two non-negative integers
@@ -235,6 +286,7 @@ static void draw_loop_frame(
         camera_position,
         DEFAULT_CAMERA_FORWARD,
         light_world_position,
+        NULL,
         NULL
     );
 }
@@ -517,7 +569,8 @@ static void draw_drop_recording_frame(int frame, const void *context) {
         recording->frames[frame].camera_position,
         recording->camera_forward,
         recording->light_world_position,
-        &stage
+        &stage,
+        NULL
     );
 }
 
@@ -594,8 +647,57 @@ static int read_drop_seconds(double *out_seconds) {
     return 1;
 }
 
+// reads the traced samples per pixel for a snapshot, returning -1 when unset and 0 when invalid
+static int read_trace_samples(int *out_samples) {
+    const char *text = getenv(TRACE_SAMPLES_ENV_VAR);
+    if (!text || !*text) return -1;
+
+    char *end = NULL;
+    long samples = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || samples < 1 || samples > INT_MAX) {
+        fprintf(stderr, "error: %s must be a whole number of samples of at least 1, not '%s'\n", TRACE_SAMPLES_ENV_VAR, text);
+        return 0;
+    }
+    *out_samples = (int)samples;
+    return 1;
+}
+
+// reads the traced material and colour names from the environment into look, returning 0 for an unknown name
+static int read_trace_look(trace_look *look) {
+    const char *material = getenv(MATERIAL_ENV_VAR);
+    if (material && *material) {
+        int found = -1;
+        for (int i = 0; i < RENDERER_MATERIAL_COUNT; i++) {
+            if (strcmp(material, MATERIAL_NAMES[i]) == 0) found = i;
+        }
+        if (found < 0) {
+            fprintf(stderr, "error: %s must be matte, plastic, metal or glass, not '%s'\n", MATERIAL_ENV_VAR, material);
+            return 0;
+        }
+        look->material = found;
+    }
+
+    const char *colour = getenv(COLOUR_ENV_VAR);
+    if (colour && *colour) {
+        int found = -1;
+        for (int i = 0; i < COLOUR_PRESET_COUNT; i++) {
+            if (strcmp(colour, COLOUR_PRESETS[i].name) == 0) found = i;
+        }
+        if (found < 0) {
+            fprintf(stderr, "error: %s must be grey, red, blue, gold or green, not '%s'\n", COLOUR_ENV_VAR, colour);
+            return 0;
+        }
+        look->colour = found;
+    }
+    return 1;
+}
+
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
+    trace_look look = {RENDERER_MATERIAL_MATTE, 0};
+    int trace_target = 0;
+    if (read_trace_samples(&trace_target) == 0 || !read_trace_look(&look)) return 1;
+
     // fall back to a default model if none is given
     const char *model_name = (argc > 1) ? argv[1] : DEFAULT_MODEL_NAME;
 
@@ -684,7 +786,8 @@ int main(int argc, char *argv[]) {
         floor_mesh_id,
         subdivision_level_buffers(&subdivisions, 0)->gpu_mesh_id,
         build_planar_shadow_matrix(towards_drop_light, floor_height + SHADOW_LIFT_RADII * model_radius),
-        SHADOW_MAX_ALPHA
+        SHADOW_MAX_ALPHA,
+        FLOOR_GRID_SPACING_RADII * model_radius
     };
     point drop_camera_default = drop_camera_position(model_radius);
     int drop_mode = 0;
@@ -728,6 +831,13 @@ int main(int argc, char *argv[]) {
     int wireframe_view = 0;
     int was_space_down = 0;
 
+    // t path traces the shaded view, and m and c step its material and colour; a traced snapshot waits for its samples
+    int trace_view = trace_target > 0;
+    int trace_samples = 0;
+    int was_t_down = 0;
+    int was_m_down = 0;
+    int was_c_down = 0;
+
     // subdivision raises the triangle count by four per level to stress the renderer
     int subdivision_level = 0;
     int was_plus_down = 0;
@@ -756,6 +866,25 @@ int main(int argc, char *argv[]) {
             wireframe_view = !wireframe_view;
         }
         was_space_down = is_space_down;
+
+        int is_t_down = key_down(GLFW_KEY_T);
+        int is_m_down = key_down(GLFW_KEY_M);
+        int is_c_down = key_down(GLFW_KEY_C);
+        if (is_t_down && !was_t_down) {
+            trace_view = !trace_view;
+            printf("%s: %s %s\n", trace_view ? "path tracing" : "raster", MATERIAL_NAMES[look.material], COLOUR_PRESETS[look.colour].name);
+        }
+        if (is_m_down && !was_m_down) {
+            look.material = (look.material + 1) % RENDERER_MATERIAL_COUNT;
+            printf("material: %s\n", MATERIAL_NAMES[look.material]);
+        }
+        if (is_c_down && !was_c_down) {
+            look.colour = (look.colour + 1) % COLOUR_PRESET_COUNT;
+            printf("colour: %s\n", COLOUR_PRESETS[look.colour].name);
+        }
+        was_t_down = is_t_down;
+        was_m_down = is_m_down;
+        was_c_down = is_c_down;
 
         // step the subdivision level on + and - key press edges
         int is_plus_down = key_down(GLFW_KEY_EQUAL);
@@ -873,17 +1002,27 @@ int main(int argc, char *argv[]) {
 
         stage.shadow_alpha = drop_shadow_alpha(&body, model_radius);
 
-        draw_scene(
+        trace_samples = draw_scene(
             subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,
             wireframe_view,
             &model_matrix,
             camera_position,
             camera_forward,
             drop_mode ? drop_light_world_position : fixed_world_light_position,
-            drop_mode ? &stage : NULL
+            drop_mode ? &stage : NULL,
+            trace_view ? &look : NULL
         );
+        if (trace_samples < 0) {
+            fprintf(stderr, "error: path tracing failed, so the view returns to raster\n");
+            trace_view = 0;
+            if (autoshot_ppm_path) {
+                update_display();
+                break;
+            }
+        }
 
-        if (autoshot_ppm_path && !autoshot_done) {
+        int trace_ready = !trace_view || wireframe_view || trace_samples >= trace_target;
+        if (autoshot_ppm_path && !autoshot_done && trace_ready) {
             if (renderer_capture_framebuffer_ppm(autoshot_ppm_path)) {
                 printf("saved framebuffer snapshot to %s\n", autoshot_ppm_path);
             } else {
@@ -898,6 +1037,8 @@ int main(int argc, char *argv[]) {
         if (autoshot_done) {
             break;
         }
+        // a snapshot still gathering samples holds every motion still, so each frame adds to the same image
+        if (autoshot_ppm_path) continue;
 
         // the body falls in fixed steps while the spin pauses, so returning to spin resumes the same pose
         if (drop_mode) {

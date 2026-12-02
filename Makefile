@@ -15,6 +15,9 @@ SHADER_LIBRARY = graphix.metallib
 
 MODEL ?= cube
 DROP ?=
+TRACE ?=
+MATERIAL ?=
+COLOUR ?=
 SHOT_DIR ?= var/shots
 DEMO_DIR ?= var/demo
 BENCH_DIR ?= var/bench
@@ -37,8 +40,9 @@ run: $(OUTPUT) $(SHADER_LIBRARY)
 	./$(OUTPUT) $(MODEL)
 
 # renders one frame of MODEL to SHOT_DIR/MODEL.png and exits, or DROP seconds after a drop to SHOT_DIR/MODEL-DROPs.png
+# with TRACE, path traces that many samples per pixel in MATERIAL and COLOUR, named with -trace and both
 shot: $(OUTPUT) $(SHADER_LIBRARY)
-	./scripts/shot.sh $(MODEL) $(SHOT_DIR) $(DROP)
+	GRAPHIX_TRACE_SAMPLES="$(TRACE)" GRAPHIX_MATERIAL="$(MATERIAL)" GRAPHIX_COLOUR="$(COLOUR)" ./scripts/shot.sh $(MODEL) $(SHOT_DIR) $(DROP)
 
 # renders one loop of MODEL with a subdivision sweep in a macos window frame to DEMO_DIR/MODEL.webp, or DROP seconds of a drop to DEMO_DIR/MODEL-drop.webp
 demo: $(OUTPUT) $(SHADER_LIBRARY)
