@@ -23,6 +23,7 @@ make
 ./graphix <model>          # loads models/<model>.obj
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
 make shot MODEL=<model> DROP=<seconds>  # renders the model that long after a drop to var/shots/<model>-<seconds>s.png
+make shot MODEL=<model> TRACE=<samples> MATERIAL=<material> COLOUR=<colour>  # path traces that many samples per pixel to var/shots/<model>-trace-<material>-<colour>.png
 make demo MODEL=<model>    # renders one loop in a macos window frame to var/demo/<model>.webp
 make demo MODEL=<model> DROP=<seconds>  # renders that long of a drop in a macos window frame to var/demo/<model>-drop.webp
 make bench MODEL=<model>   # times builds and frames per subdivision level to var/bench/<model>.txt
@@ -34,6 +35,9 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | --- | --- |
 | <kbd>Esc</kbd> | Close window |
 | <kbd>Space</kbd> | Toggle wireframe |
+| <kbd>T</kbd> | Toggle path tracing |
+| <kbd>M</kbd> | Cycle traced material: matte, plastic, metal, glass |
+| <kbd>C</kbd> | Cycle traced colour: grey, red, blue, gold, green |
 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space |
 | <kbd>Left click</kbd> + drag | Pan camera |
 | Scroll | Zoom in/out |
@@ -45,4 +49,4 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 
 ## Requirements
 
-- macOS
+- macOS, with a gpu that supports metal ray tracing for path tracing
