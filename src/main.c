@@ -97,11 +97,25 @@ static const colour_preset COLOUR_PRESETS[] = {
 };
 #define COLOUR_PRESET_COUNT ((int)(sizeof(COLOUR_PRESETS) / sizeof(COLOUR_PRESETS[0])))
 
+// the colour index of a model colour picked in the colour panel rather than a preset
+#define COLOUR_PICKED (-1)
+
 // how the model looks when path traced
 typedef struct {
     int material;
     int colour;
+    int picked_rgb[3];
 } trace_look;
+
+// returns the traced model colour as 0-255 rgb
+static const int *trace_look_rgb(const trace_look *look) {
+    return look->colour == COLOUR_PICKED ? look->picked_rgb : COLOUR_PRESETS[look->colour].rgb;
+}
+
+// returns the name the console shows for the traced model colour
+static const char *trace_look_colour_name(const trace_look *look) {
+    return look->colour == COLOUR_PICKED ? "picked" : COLOUR_PRESETS[look->colour].name;
+}
 
 static const point WORLD_UP = {0.0f, 1.0f, 0.0f, 0.0f};
 static const point FORWARD_FALLBACK = {0.0f, 0.0f, 1.0f, 0.0f};
@@ -215,7 +229,7 @@ static int draw_scene(
             renderer_trace_floor(stage->floor_mesh_id, view_array, stage->grid_spacing,
                 FLOOR_RGB[0], FLOOR_RGB[1], FLOOR_RGB[2], GRID_RGB[0], GRID_RGB[1], GRID_RGB[2]);
         }
-        const int *rgb = COLOUR_PRESETS[look->colour].rgb;
+        const int *rgb = trace_look_rgb(look);
         renderer_trace_mesh(gpu_mesh_id, model_to_camera_array, look->material, rgb[0], rgb[1], rgb[2]);
         // the view matrix has no scale, so its second column is world up seen from the camera
         return renderer_trace_frame(
@@ -698,7 +712,7 @@ static int read_trace_look(trace_look *look) {
 
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
-    trace_look look = {RENDERER_MATERIAL_MATTE, 0};
+    trace_look look = {RENDERER_MATERIAL_MATTE, 0, {0, 0, 0}};
     int trace_target = 0;
     if (read_trace_samples(&trace_target) == 0 || !read_trace_look(&look)) return 1;
 
@@ -835,7 +849,7 @@ int main(int argc, char *argv[]) {
     int wireframe_view = 0;
     int was_space_down = 0;
 
-    // t path traces the shaded view, and m and c step its material and colour; a traced snapshot waits for its samples
+    // t path traces the shaded view, m and c step its material and colour, and shift c opens the colour panel; a traced snapshot waits for its samples
     int trace_view = trace_target > 0;
     int trace_samples = 0;
     int was_t_down = 0;
@@ -881,16 +895,24 @@ int main(int argc, char *argv[]) {
         int is_c_down = key_down(GLFW_KEY_C);
         if (is_t_down && !was_t_down) {
             trace_view = !trace_view;
-            printf("%s: %s %s\n", trace_view ? "path tracing" : "raster", MATERIAL_NAMES[look.material], COLOUR_PRESETS[look.colour].name);
+            printf("%s: %s %s\n", trace_view ? "path tracing" : "raster", MATERIAL_NAMES[look.material], trace_look_colour_name(&look));
         }
         if (is_m_down && !was_m_down) {
             look.material = (look.material + 1) % RENDERER_MATERIAL_COUNT;
             printf("material: %s\n", MATERIAL_NAMES[look.material]);
         }
-        if (is_c_down && !was_c_down) {
+        int is_shift_down = key_down(GLFW_KEY_LEFT_SHIFT) || key_down(GLFW_KEY_RIGHT_SHIFT);
+        if (is_c_down && !was_c_down && is_shift_down) {
+            const int *rgb = trace_look_rgb(&look);
+            renderer_show_colour_panel(rgb[0], rgb[1], rgb[2]);
+            look.colour = COLOUR_PICKED;
+            printf("colour: picked in the colour panel\n");
+        } else if (is_c_down && !was_c_down) {
+            // the picked colour sits before the presets, so c from it goes to the first preset
             look.colour = (look.colour + 1) % COLOUR_PRESET_COUNT;
             printf("colour: %s\n", COLOUR_PRESETS[look.colour].name);
         }
+        if (look.colour == COLOUR_PICKED) renderer_picked_colour(look.picked_rgb);
         was_t_down = is_t_down;
         was_m_down = is_m_down;
         was_c_down = is_c_down;
@@ -943,7 +965,7 @@ int main(int argc, char *argv[]) {
         float turn_delta_x = 0.0f;
         float turn_delta_y = 0.0f;
         get_right_mouse_drag_delta(&turn_delta_x, &turn_delta_y);
-        if (key_down(GLFW_KEY_LEFT_SHIFT) || key_down(GLFW_KEY_RIGHT_SHIFT)) {
+        if (is_shift_down) {
             turn_delta_x += drag_delta_x;
             turn_delta_y += drag_delta_y;
             drag_delta_x = 0.0f;

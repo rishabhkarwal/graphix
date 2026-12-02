@@ -154,6 +154,27 @@ typedef struct {
 @implementation gpu_mesh
 @end
 
+// the colour picked in the system colour panel, as 0-255 srgb, written only when the panel changes it
+static int picked_rgb[RGB_COMPONENT_COUNT] = {0, 0, 0};
+
+// receives the colour panel's changes
+@interface colour_listener : NSObject
+- (void)colour_changed:(NSColorPanel *)panel;
+@end
+
+@implementation colour_listener
+- (void)colour_changed:(NSColorPanel *)panel {
+    NSColor *colour = [panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    // a pattern or other colour with no srgb form keeps the last pick
+    if (!colour) return;
+    picked_rgb[0] = (int)lround(colour.redComponent * COLOUR_MAX_COMPONENT);
+    picked_rgb[1] = (int)lround(colour.greenComponent * COLOUR_MAX_COMPONENT);
+    picked_rgb[2] = (int)lround(colour.blueComponent * COLOUR_MAX_COMPONENT);
+}
+@end
+
+static colour_listener *colour_panel_listener = nil;
+
 static GLFWwindow *screen = NULL;
 static int screen_width = 0;
 static int screen_height = 0;
@@ -499,6 +520,10 @@ void quit_renderer(void) {
             trace_scratch_buffers[i] = nil;
         }
         trace_slots_free = nil;
+        if (colour_panel_listener) {
+            NSColorPanel.sharedColorPanel.target = nil;
+            colour_panel_listener = nil;
+        }
         metal_layer = nil;
         queue = nil;
         device = nil;
@@ -557,6 +582,30 @@ void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
 void get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
     if (!out_delta_x || !out_delta_y) return;
     read_mouse_drag(GLFW_MOUSE_BUTTON_RIGHT, &right_drag, out_delta_x, out_delta_y);
+}
+
+// shows the system colour panel starting from the given 0-255 colour, which becomes the picked colour
+void renderer_show_colour_panel(int r, int g, int b) {
+    @autoreleasepool {
+        if (!colour_panel_listener) colour_panel_listener = [colour_listener new];
+        picked_rgb[0] = r;
+        picked_rgb[1] = g;
+        picked_rgb[2] = b;
+        NSColorPanel *panel = NSColorPanel.sharedColorPanel;
+        panel.showsAlpha = NO;
+        panel.continuous = YES;
+        panel.target = nil;
+        panel.color = [NSColor colorWithSRGBRed:r / COLOUR_MAX_COMPONENT green:g / COLOUR_MAX_COMPONENT blue:b / COLOUR_MAX_COMPONENT alpha:OPAQUE_ALPHA];
+        // the target is set after the colour, so the starting colour does not come back as a pick
+        panel.target = colour_panel_listener;
+        panel.action = @selector(colour_changed:);
+        [panel orderFront:nil];
+    }
+}
+
+// writes the colour last picked in the colour panel as 0-255 srgb
+void renderer_picked_colour(int out_rgb[3]) {
+    for (int i = 0; i < RGB_COMPONENT_COUNT; i++) out_rgb[i] = picked_rgb[i];
 }
 
 // returns and resets accumulated scroll delta

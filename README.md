@@ -38,6 +38,7 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | <kbd>T</kbd> | Toggle path tracing |
 | <kbd>M</kbd> | Cycle traced material: matte, plastic, metal, glass |
 | <kbd>C</kbd> | Cycle traced colour: grey, red, blue, gold, green |
+| <kbd>Shift</kbd> + <kbd>C</kbd> | Pick any traced colour in the colour panel |
 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space |
 | <kbd>Left click</kbd> + drag | Pan camera |
 | Scroll | Zoom in/out |
