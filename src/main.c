@@ -89,6 +89,19 @@ typedef struct {
     float shadow_alpha;
 } drop_stage;
 
+// draws frame number frame of a recording described by context
+typedef void (*frame_drawer)(int frame, const void *context);
+
+// what the spin demo recording needs to draw any of its frames
+typedef struct {
+    subdivision_cache *subdivisions;
+    int frame_count;
+    int top_level;
+    double loop_seconds;
+    point camera_position;
+    point light_world_position;
+} spin_recording;
+
 // draws one mesh with the given model and camera matrices in shaded or wireframe mode
 static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_camera, point light_camera_position, const int base_rgb[3], const int wire_rgb[3]) {
     float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
@@ -236,25 +249,8 @@ static void draw_demo_frame(
     draw_loop_frame(subdivisions, level, wireframe, loop_seconds * frame / frame_count, camera_position, light_world_position);
 }
 
-// renders one exact rotation loop to numbered ppm frames in dir, with the fps the title bar would show in fps.txt
-static int record_demo(
-    const char *dir,
-    subdivision_cache *subdivisions,
-    point camera_position,
-    point light_world_position
-) {
-    double loop_seconds = rotation_loop_seconds();
-    if (loop_seconds <= 0.0) {
-        fprintf(stderr, "error: the model does not rotate, so there is no loop to record\n");
-        return 0;
-    }
-
-    int top_level = 0;
-    while (top_level < MAX_SUBDIVISION_LEVEL && ensure_subdivision_level(subdivisions, top_level + 1)) {
-        top_level++;
-    }
-
-    int frame_count = (int)lround(loop_seconds * RECORD_FPS);
+// renders frame_count frames from draw to numbered ppm frames in dir, with the fps the title bar would show in fps.txt
+static int record_frames(const char *dir, int frame_count, frame_drawer draw, const void *context) {
     int *rendered = calloc((size_t)frame_count, sizeof(int));
     double *elapsed = calloc((size_t)frame_count, sizeof(double));
     if (!rendered || !elapsed) {
@@ -275,7 +271,7 @@ static int record_demo(
                 fprintf(stderr, "error: recording stopped before the fps pass finished\n");
                 return 0;
             }
-            draw_demo_frame(subdivisions, i, frame_count, top_level, loop_seconds, camera_position, light_world_position);
+            draw(i, context);
             update_display();
             rendered[i]++;
             now = glfwGetTime();
@@ -312,7 +308,7 @@ static int record_demo(
             ok = 0;
             break;
         }
-        draw_demo_frame(subdivisions, i, frame_count, top_level, loop_seconds, camera_position, light_world_position);
+        draw(i, context);
         snprintf(path, sizeof(path), RECORD_FRAME_FORMAT, dir, i);
         if (!renderer_capture_framebuffer_ppm(path)) {
             fprintf(stderr, "error: failed to save frame to %s\n", path);
@@ -329,10 +325,44 @@ static int record_demo(
     }
     free(rendered);
     free(elapsed);
-    if (ok) {
-        printf("recorded %d frames over a %.3f s loop, top level %d\n", frame_count, loop_seconds, top_level);
-    }
     return ok;
+}
+
+// draws one frame of the spin demo from its spin_recording
+static void draw_spin_recording_frame(int frame, const void *context) {
+    const spin_recording *recording = context;
+    draw_demo_frame(
+        recording->subdivisions,
+        frame,
+        recording->frame_count,
+        recording->top_level,
+        recording->loop_seconds,
+        recording->camera_position,
+        recording->light_world_position
+    );
+}
+
+// renders one exact rotation loop with a subdivision sweep to numbered ppm frames in dir
+static int record_demo(
+    const char *dir,
+    subdivision_cache *subdivisions,
+    point camera_position,
+    point light_world_position
+) {
+    spin_recording recording = {subdivisions, 0, 0, rotation_loop_seconds(), camera_position, light_world_position};
+    if (recording.loop_seconds <= 0.0) {
+        fprintf(stderr, "error: the model does not rotate, so there is no loop to record\n");
+        return 0;
+    }
+
+    while (recording.top_level < MAX_SUBDIVISION_LEVEL && ensure_subdivision_level(subdivisions, recording.top_level + 1)) {
+        recording.top_level++;
+    }
+    recording.frame_count = (int)lround(recording.loop_seconds * RECORD_FPS);
+
+    if (!record_frames(dir, recording.frame_count, draw_spin_recording_frame, &recording)) return 0;
+    printf("recorded %d frames over a %.3f s loop, top level %d\n", recording.frame_count, recording.loop_seconds, recording.top_level);
+    return 1;
 }
 
 // orders two frame times for qsort
