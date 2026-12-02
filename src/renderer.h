@@ -5,6 +5,8 @@
 
 // window points from the view centre per unit of camera x or y at unit depth
 #define RENDERER_PROJECTION_SCALE 800.0f
+// camera depth beyond which nothing is drawn
+#define RENDERER_FAR_DEPTH 200.0f
 
 // window properties
 int init_renderer(int width, int height, const char *title);

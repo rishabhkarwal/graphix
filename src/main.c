@@ -68,6 +68,7 @@
 #define FLOOR_FADE_START_RADII 15.0f
 #define FLOOR_FADE_END_RADII 45.0f
 #define NO_FADE 0.0f
+#define FLOOR_FADE_FAR_FRACTION 0.95f
 #define FLOOR_GRID_SPACING_RADII 1.0f
 #define FLOOR_GRID_LIFT_RADII 0.02f
 #define SHADOW_LIFT_RADII 0.008f
@@ -823,14 +824,17 @@ int main(int argc, char *argv[]) {
         towards_drop_light.z * DROP_LIGHT_DISTANCE_RADII * model_radius,
         1.0f
     };
+    // a large model would push the fade past the far plane, so the whole fade shrinks to end just inside it
+    float fade_end = fminf(FLOOR_FADE_END_RADII * model_radius, FLOOR_FADE_FAR_FRACTION * RENDERER_FAR_DEPTH);
+    float fade_start = fade_end * FLOOR_FADE_START_RADII / FLOOR_FADE_END_RADII;
     drop_stage stage = {
         floor_mesh_id,
         subdivision_level_buffers(&subdivisions, 0)->gpu_mesh_id,
         build_planar_shadow_matrix(towards_drop_light, floor_height + SHADOW_LIFT_RADII * model_radius),
         SHADOW_MAX_ALPHA,
         FLOOR_GRID_SPACING_RADII * model_radius,
-        FLOOR_FADE_START_RADII * model_radius,
-        FLOOR_FADE_END_RADII * model_radius
+        fade_start,
+        fade_end
     };
     point drop_camera_default = drop_camera_position(model_radius);
     int drop_mode = 0;

@@ -82,7 +82,6 @@
 #define TONE_MAP_OUTPUT_TEXTURE_SLOT 1
 
 static const float RENDER_NEAR_DEPTH = 0.05f;
-static const float RENDER_FAR_DEPTH = 200.0f;
 static const float RENDER_AMBIENT_LIGHT = 0.15f;
 static const float RENDER_DIFFUSE_LIGHT_SCALE = 0.85f;
 static const float SHADOW_RGB[RGB_COMPONENT_COUNT] = {0.0f, 0.0f, 0.0f};
@@ -785,7 +784,7 @@ static draw_uniforms base_uniforms(const float *model_to_camera, float pan_x, fl
     uniforms.viewport_half[0] = screen_width * VIEWPORT_HALF_SCALE;
     uniforms.viewport_half[1] = screen_height * VIEWPORT_HALF_SCALE;
     uniforms.depth_range[0] = RENDER_NEAR_DEPTH;
-    uniforms.depth_range[1] = RENDER_FAR_DEPTH;
+    uniforms.depth_range[1] = RENDERER_FAR_DEPTH;
     uniforms.pan[0] = pan_x;
     uniforms.pan[1] = pan_y;
     uniforms.lighting_mix[0] = RENDER_AMBIENT_LIGHT;
@@ -1272,7 +1271,7 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.pixel_to_camera[0] = screen_width * VIEWPORT_HALF_SCALE / RENDERER_PROJECTION_SCALE;
         frame.pixel_to_camera[1] = screen_height * VIEWPORT_HALF_SCALE / RENDERER_PROJECTION_SCALE;
         frame.depth_range[0] = RENDER_NEAR_DEPTH;
-        frame.depth_range[1] = RENDER_FAR_DEPTH;
+        frame.depth_range[1] = RENDERER_FAR_DEPTH;
         frame.sample_count = TRACE_SAMPLES_PER_FRAME;
         MTLSize group = MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1);
 
