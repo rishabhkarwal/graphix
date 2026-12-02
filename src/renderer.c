@@ -95,8 +95,8 @@ static const char *vertex_shader_source =
     "  }\n"
     "  float clip_x = (camera_pos.x * u_projection_scale + u_pan.x * camera_z) / u_viewport_half.x;\n"
     "  float clip_y = (camera_pos.y * u_projection_scale + u_pan.y * camera_z) / u_viewport_half.y;\n"
-    "  float clip_z_ndc = ((camera_z - near_depth) / (far_depth - near_depth)) * 2.0 - 1.0;\n"
-    "  float clip_z = clip_z_ndc * clip_w;\n"
+    "  // depth after the divide must be affine in 1/z, as the rasteriser interpolates it linearly across the screen\n"
+    "  float clip_z = ((far_depth + near_depth) * camera_z - 2.0 * far_depth * near_depth) / (far_depth - near_depth);\n"
     "  gl_Position = vec4(clip_x, clip_y, clip_z, clip_w);\n"
     "  v_camera_pos = camera_pos.xyz;\n"
     "}\n";
