@@ -21,12 +21,17 @@
 #define GL_CONTEXT_MINOR_VERSION 1
 #define POSITION_ATTRIBUTE 0
 #define DRAW_MODE_COUNT 2
+#define FACE_NORMAL_TEXTURE_UNIT 0
+#define NORMAL_EPSILON 0.000001f
+#define NORMAL_FALLBACK_Z 1.0f
 
 typedef struct {
     GLuint vao_triangles;
     GLuint vao_lines;
     GLuint vbo_positions;
     GLuint ibo_triangles;
+    GLuint tbo_face_normals;
+    GLuint texture_face_normals;
     GLuint ibo_lines;
     GLsizei triangle_index_count;
     GLsizei line_index_count;
@@ -51,6 +56,8 @@ static GLint depth_range_uniform = -1;
 static GLint model_to_camera_uniform = -1;
 static GLint pan_uniform = -1;
 static GLint use_lighting_uniform = -1;
+static GLint face_normals_uniform = -1;
+static GLint max_texture_buffer_texels = 0;
 static GLint base_colour_uniform = -1;
 static GLint wire_colour_uniform = -1;
 static GLint projection_scale_uniform = -1;
@@ -101,6 +108,8 @@ static const char *fragment_shader_source =
     "uniform int u_use_lighting;\n"
     "uniform vec3 u_base_colour;\n"
     "uniform vec3 u_wire_colour;\n"
+    "uniform mat4 u_model_to_camera;\n"
+    "uniform samplerBuffer u_face_normals;\n"
     "in vec3 v_camera_pos;\n"
     "out vec4 frag_colour;\n"
     "void main() {\n"
@@ -108,11 +117,8 @@ static const char *fragment_shader_source =
     "    frag_colour = vec4(u_wire_colour, 1.0);\n"
     "    return;\n"
     "  }\n"
-    "  // the camera looks down +z with y up, so this cross product of screen derivatives faces the viewer\n"
-    "  vec3 face_normal = cross(dFdy(v_camera_pos), dFdx(v_camera_pos));\n"
-    "  float normal_length = length(face_normal);\n"
-    "  // a sliver thinner than the derivative precision has no direction, so treat it as facing the viewer\n"
-    "  vec3 normal_camera = normal_length > 0.0 ? face_normal / normal_length : vec3(0.0, 0.0, -1.0);\n"
+    "  // triangles share vertices, so the flat normal comes per triangle from a buffer rather than per vertex\n"
+    "  vec3 normal_camera = normalize(mat3(u_model_to_camera) * texelFetch(u_face_normals, gl_PrimitiveID).xyz);\n"
     "  vec3 to_light_camera = normalize(u_light_camera - v_camera_pos);\n"
     "  float diffuse = max(dot(normal_camera, to_light_camera), 0.0);\n"
     "  float intensity = min(1.0, u_lighting_mix.x + u_lighting_mix.y * diffuse);\n"
@@ -200,6 +206,25 @@ static int ensure_mesh_capacity(int required_count) {
     return 1;
 }
 
+// writes the unit face normal of one triangle, or +z for a degenerate one
+static void write_triangle_normal(point a, point b, point c, float *out_normal) {
+    float abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    float acx = c.x - a.x, acy = c.y - a.y, acz = c.z - a.z;
+    float x = aby * acz - abz * acy;
+    float y = abz * acx - abx * acz;
+    float z = abx * acy - aby * acx;
+    float length = sqrtf(x * x + y * y + z * z);
+    if (length <= NORMAL_EPSILON) {
+        out_normal[0] = 0.0f;
+        out_normal[1] = 0.0f;
+        out_normal[2] = NORMAL_FALLBACK_Z;
+        return;
+    }
+    out_normal[0] = x / length;
+    out_normal[1] = y / length;
+    out_normal[2] = z / length;
+}
+
 // releases opengl buffers associated with one gpu mesh
 static void free_mesh_gpu_resources(gpu_mesh *mesh) {
     if (!mesh || !mesh->in_use) return;
@@ -208,6 +233,8 @@ static void free_mesh_gpu_resources(gpu_mesh *mesh) {
     if (mesh->vao_lines) glDeleteVertexArrays(1, &mesh->vao_lines);
     if (mesh->vbo_positions) glDeleteBuffers(1, &mesh->vbo_positions);
     if (mesh->ibo_triangles) glDeleteBuffers(1, &mesh->ibo_triangles);
+    if (mesh->texture_face_normals) glDeleteTextures(1, &mesh->texture_face_normals);
+    if (mesh->tbo_face_normals) glDeleteBuffers(1, &mesh->tbo_face_normals);
     if (mesh->ibo_lines) glDeleteBuffers(1, &mesh->ibo_lines);
 
     *mesh = (gpu_mesh){0};
@@ -269,6 +296,11 @@ int init_renderer(int width, int height, const char *title) {
     model_to_camera_uniform = glGetUniformLocation(shader_program, "u_model_to_camera");
     pan_uniform = glGetUniformLocation(shader_program, "u_pan");
     use_lighting_uniform = glGetUniformLocation(shader_program, "u_use_lighting");
+    face_normals_uniform = glGetUniformLocation(shader_program, "u_face_normals");
+    glUseProgram(shader_program);
+    glUniform1i(face_normals_uniform, FACE_NORMAL_TEXTURE_UNIT);
+    glUseProgram(0);
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_texture_buffer_texels);
     base_colour_uniform = glGetUniformLocation(shader_program, "u_base_colour");
     wire_colour_uniform = glGetUniformLocation(shader_program, "u_wire_colour");
     projection_scale_uniform = glGetUniformLocation(shader_program, "u_projection_scale");
@@ -436,13 +468,20 @@ int renderer_upload_mesh(
     int mesh_id = allocate_mesh_slot();
     if (mesh_id < 0) return -1;
 
+    if (triangle_count > max_texture_buffer_texels) {
+        fprintf(stderr, "error: %d triangles exceed the %d face normals a texture buffer can hold\n", triangle_count, max_texture_buffer_texels);
+        return -1;
+    }
+
     float *position_data = malloc((size_t)point_count * RGB_COMPONENT_COUNT * sizeof(float));
     unsigned int *triangle_indices = malloc((size_t)triangle_count * TRIANGLE_VERTEX_COUNT * sizeof(unsigned int));
+    float *face_normals = malloc((size_t)triangle_count * RGB_COMPONENT_COUNT * sizeof(float));
     unsigned int *line_indices = malloc((size_t)edge_count * EDGE_VERTEX_COUNT * sizeof(unsigned int));
 
-    if (!position_data || !triangle_indices || (!line_indices && edge_count > 0)) {
+    if (!position_data || !triangle_indices || !face_normals || (!line_indices && edge_count > 0)) {
         free(position_data);
         free(triangle_indices);
+        free(face_normals);
         free(line_indices);
         return -1;
     }
@@ -457,6 +496,7 @@ int renderer_upload_mesh(
         triangle_indices[i * TRIANGLE_VERTEX_COUNT + 0] = (unsigned int)triangles[i].a;
         triangle_indices[i * TRIANGLE_VERTEX_COUNT + 1] = (unsigned int)triangles[i].b;
         triangle_indices[i * TRIANGLE_VERTEX_COUNT + 2] = (unsigned int)triangles[i].c;
+        write_triangle_normal(positions[triangles[i].a], positions[triangles[i].b], positions[triangles[i].c], &face_normals[i * RGB_COMPONENT_COUNT]);
     }
 
     for (int i = 0; i < edge_count; i++) {
@@ -470,12 +510,16 @@ int renderer_upload_mesh(
     glGenBuffers(1, &mesh.vbo_positions);
     glGenBuffers(1, &mesh.ibo_triangles);
     glGenBuffers(1, &mesh.ibo_lines);
+    glGenBuffers(1, &mesh.tbo_face_normals);
+    glGenTextures(1, &mesh.texture_face_normals);
     mesh.in_use = 1;
-    if (!mesh.vao_triangles || !mesh.vao_lines || !mesh.vbo_positions || !mesh.ibo_triangles || !mesh.ibo_lines) {
+    if (!mesh.vao_triangles || !mesh.vao_lines || !mesh.vbo_positions || !mesh.ibo_triangles || !mesh.ibo_lines
+        || !mesh.tbo_face_normals || !mesh.texture_face_normals) {
         fprintf(stderr, "error: could not create mesh buffers\n");
         free_mesh_gpu_resources(&mesh);
         free(position_data);
         free(triangle_indices);
+        free(face_normals);
         free(line_indices);
         return -1;
     }
@@ -490,6 +534,13 @@ int renderer_upload_mesh(
         triangle_indices,
         GL_STATIC_DRAW
     );
+
+    glBindBuffer(GL_TEXTURE_BUFFER, mesh.tbo_face_normals);
+    glBufferData(GL_TEXTURE_BUFFER, (size_t)triangle_count * RGB_COMPONENT_COUNT * sizeof(float), face_normals, GL_STATIC_DRAW);
+    glBindTexture(GL_TEXTURE_BUFFER, mesh.texture_face_normals);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, mesh.tbo_face_normals);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo_lines);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, (size_t)edge_count * EDGE_VERTEX_COUNT * sizeof(unsigned int), line_indices, GL_STATIC_DRAW);
@@ -510,6 +561,7 @@ int renderer_upload_mesh(
 
     free(position_data);
     free(triangle_indices);
+    free(face_normals);
     free(line_indices);
 
     mesh.triangle_index_count = (GLsizei)(triangle_count * TRIANGLE_VERTEX_COUNT);
@@ -570,6 +622,8 @@ void renderer_draw_mesh(
         glCullFace(GL_BACK);
         glFrontFace(GL_CW);
 
+        glActiveTexture(GL_TEXTURE0 + FACE_NORMAL_TEXTURE_UNIT);
+        glBindTexture(GL_TEXTURE_BUFFER, mesh->texture_face_normals);
         glBindVertexArray(mesh->vao_triangles);
         glDrawElements(GL_TRIANGLES, mesh->triangle_index_count, GL_UNSIGNED_INT, (const void *)0);
     }
