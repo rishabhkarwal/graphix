@@ -1,10 +1,13 @@
 CC = clang
-# apple deprecated opengl in 10.14; silencing it keeps real -Wall -Wextra hits visible
-CFLAGS = -Wall -Wextra -O2 -std=c99 -I/opt/homebrew/include -DGL_SILENCE_DEPRECATION
-LDFLAGS = -L/opt/homebrew/lib -lglfw -framework OpenGL -lm
+# glfw only opens the window, so it pulls in no graphics api headers
+CFLAGS = -Wall -Wextra -O2 -std=c99 -I/opt/homebrew/include -DGLFW_INCLUDE_NONE
+# the renderer is objective-c, as metal and the window layer have no c interface
+OBJCFLAGS = -Wall -Wextra -O2 -fobjc-arc -I/opt/homebrew/include
+LDFLAGS = -L/opt/homebrew/lib -lglfw -framework Metal -framework QuartzCore -framework AppKit -lm
 
-SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision.c src/physics.c src/floor.c
-OBJECTS = $(SOURCES:.c=.o)
+SOURCES = src/main.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision.c src/physics.c src/floor.c
+OBJC_SOURCES = src/renderer.m
+OBJECTS = $(SOURCES:.c=.o) $(OBJC_SOURCES:.m=.o)
 OUTPUT = graphix
 
 MODEL ?= cube
@@ -20,6 +23,9 @@ $(OUTPUT): $(OBJECTS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
+
+%.o: %.m
+	$(CC) $(OBJCFLAGS) -c $< -o $@
 
 run: $(OUTPUT)
 	./$(OUTPUT) $(MODEL)
