@@ -397,7 +397,7 @@ int renderer_capture_framebuffer_ppm(const char *path) {
 
     fprintf(out, "P6\n%d %d\n255\n", width, height);
 
-    // glReadPixels returns bottom-up rows; write top-down for normal image orientation.
+    // glReadPixels returns bottom-up rows, so write top-down for normal image orientation
     for (int y = height - 1; y >= 0; y--) {
         fwrite(
             pixels + (size_t)y * (size_t)width * RGB_COMPONENT_COUNT,

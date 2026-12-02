@@ -25,7 +25,7 @@ void orient_mesh_triangles_outward(const point *points, triangle *triangles, int
         point ac = subtract(c, a);
         point normal = cross(ab, ac);
 
-        // meshes are centred before buffer build, so outward normals align with triangle centroid direction.
+        // meshes are centred before buffer build, so outward normals align with triangle centroid direction
         point centroid = (point){
             (a.x + b.x + c.x) / MESH_CENTROID_DIVISOR,
             (a.y + b.y + c.y) / MESH_CENTROID_DIVISOR,

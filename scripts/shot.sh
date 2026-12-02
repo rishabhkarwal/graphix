@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Usage: scripts/shot.sh <model> <out_dir>
-# Renders one frame of models/<model>.obj to <out_dir>/<model>.png and exits.
-# Kills the renderer after 15 s so a hung window cannot block the caller.
+# usage: scripts/shot.sh <model> <output/>
+# renders one frame of models/<model>.obj to <output/><model>.png and exits
+# kills the renderer after 15 s so a hung window cannot block the caller
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
-    echo "usage: $0 <model> <out_dir>" >&2
+    echo "usage: $0 <model> <output/>" >&2
     exit 2
 fi
 
 model="$1"
-out_dir="$2"
-ppm="$out_dir/$model.ppm"
-png="$out_dir/$model.png"
-mkdir -p "$out_dir"
+output_dir="${2%/}"
+ppm="$output_dir/$model.ppm"
+png="$output_dir/$model.png"
+mkdir -p "$output_dir"
 rm -f "$ppm" "$png"
 
 GRAPHIX_AUTOSHOT_PPM="$ppm" ./graphix "$model" &
