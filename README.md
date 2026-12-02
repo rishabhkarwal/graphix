@@ -19,6 +19,7 @@ make
 ```bash
 ./graphix <model>          # loads models/<model>.obj
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
+make gif MODEL=<model>     # screen records one loop to var/gifs/<model>.gif
 ```
 
 ## Controls

@@ -9,6 +9,7 @@ OUTPUT = graphix
 
 MODEL ?= cube
 SHOT_DIR ?= var/shots
+GIF_DIR ?= var/gifs
 
 all: $(OUTPUT)
 
@@ -25,7 +26,11 @@ run: $(OUTPUT)
 shot: $(OUTPUT)
 	./scripts/shot.sh $(MODEL) $(SHOT_DIR)
 
+# screen records one loop of MODEL with a subdivision sweep to GIF_DIR/MODEL.gif
+gif: $(OUTPUT)
+	./scripts/gif.sh $(MODEL) $(GIF_DIR)
+
 clean:
 	rm -f $(OBJECTS) $(OUTPUT)
 
-.PHONY: all run shot clean
+.PHONY: all run shot gif clean
