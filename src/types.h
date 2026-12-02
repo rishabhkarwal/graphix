@@ -1,7 +1,7 @@
 #ifndef TYPES_H
 #define TYPES_H
 
-// homogeneous 3D point/vector (w = 1 for positions, w = 0 for direction vectors)
+// homogeneous 3d point/vector (w = 1 for positions, w = 0 for direction vectors)
 typedef struct {
     float x, y, z, w;
 } point;
@@ -22,7 +22,7 @@ typedef struct {
     int triangle_count;
 } vertex_adjacency;
 
-// 3D object composed of points and edges
+// 3d object composed of points and edges
 typedef struct {
     point *points;
     int point_count;

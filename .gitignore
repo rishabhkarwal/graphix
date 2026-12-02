@@ -1,11 +1,11 @@
-# Compiled binaries
+# compiled binaries
 *.out
 *.o
 graphix
 
-# Models
+# models
 models/*.obj
 !models/cube.obj
 
-# VSCode
+# vscode
 .vscode/

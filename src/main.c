@@ -49,7 +49,7 @@ static const point ORIGIN_POSITION = {0.0f, 0.0f, 0.0f, 1.0f};
 
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
-    // fallback to a default model if none presented
+    // fall back to a default model if none is given
     const char *model_name = (argc > 1) ? argv[1] : DEFAULT_MODEL_NAME;
 
     char model_filepath[MODEL_PATH_BUFFER_SIZE];
@@ -139,7 +139,7 @@ int main(int argc, char *argv[]) {
         was_plus_down = is_plus_down;
         was_minus_down = is_minus_down;
 
-        // reset camera on R key press edge
+        // reset camera on r key press edge
         int is_r_down = key_down(GLFW_KEY_R);
         if (is_r_down && !was_r_down) {
             camera_position = default_camera_position;
@@ -281,7 +281,7 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        // rotate the model so the form stays readable as 3D
+        // rotate the model so the form stays readable as 3d
         model_angle_x += MODEL_ROTATE_SPEED_X * dt;
         model_angle_y += MODEL_ROTATE_SPEED_Y * dt;
         model_angle_z += MODEL_ROTATE_SPEED_Z * dt;

@@ -177,7 +177,7 @@ void free_mesh_buffers(mesh_buffers *buffers) {
     buffers->gpu_mesh_id = -1;
 }
 
-// creates GPU-ready mesh buffers from the loaded mesh
+// creates gpu-ready mesh buffers from the loaded mesh
 int build_mesh_buffers(const mesh *source, mesh_buffers *buffers) {
     buffers->gpu_mesh_id = -1;
     buffers->built = 0;

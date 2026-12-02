@@ -21,7 +21,7 @@ mat4 mat4_identity(void) {
 
 // builds a single model-to-camera transform from euler rotation and translation
 mat4 build_transform_matrix(float pitch, float yaw, float roll, point translation) {
-    // combined rotation (Rz * Ry * Rx) plus translation in one matrix
+    // combined rotation (rz * ry * rx) plus translation in one matrix
     float sx = sinf(pitch), cx = cosf(pitch);
     float sy = sinf(yaw), cy = cosf(yaw);
     float sz = sinf(roll), cz = cosf(roll);
@@ -55,7 +55,7 @@ void mat4_to_array(const mat4 *m, float out[16]) {
     }
 }
 
-// returns the euclidean length of a 3D vector
+// returns the euclidean length of a 3d vector
 float vector_length(point v) {
     return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
 }

@@ -601,7 +601,7 @@ void renderer_draw_mesh(
 
 // clears colour and depth buffers for a new frame
 void fill_background(int r, int g, int b) {
-    // clears screen using the given RGB colour
+    // clears screen using the given rgb colour
     glClearColor(r / COLOUR_MAX_COMPONENT, g / COLOUR_MAX_COMPONENT, b / COLOUR_MAX_COMPONENT, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
