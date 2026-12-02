@@ -19,6 +19,10 @@
 #define RECORD_FRAME_FORMAT "%s/frame_%04d.ppm"
 #define RECORD_FPS_FORMAT "%s/fps.txt"
 #define SPEED_FRACTION_SCALE 1000
+#define BENCH_ENV_VAR "GRAPHIX_BENCH"
+#define BENCH_WARMUP_FRAMES 50
+#define BENCH_FRAMES 1000
+#define MS_PER_SECOND 1000.0
 
 #define PI 3.14159265359f
 #define TAU (2.0f * PI)
@@ -138,6 +142,27 @@ static double rotation_loop_seconds(void) {
     return (double)TAU * SPEED_FRACTION_SCALE / (double)divisor;
 }
 
+// draws one level of the mesh at the spin angles reached after the given seconds
+static void draw_loop_frame(
+    const subdivision_cache *subdivisions,
+    int level,
+    int wireframe,
+    double seconds,
+    point camera_position,
+    point light_world_position
+) {
+    draw_scene(
+        subdivision_level_buffers(subdivisions, level)->gpu_mesh_id,
+        wireframe,
+        (float)fmod(INITIAL_MODEL_ANGLE_X + MODEL_ROTATE_SPEED_X * seconds, TAU),
+        (float)fmod(INITIAL_MODEL_ANGLE_Y + MODEL_ROTATE_SPEED_Y * seconds, TAU),
+        (float)fmod(INITIAL_MODEL_ANGLE_Z + MODEL_ROTATE_SPEED_Z * seconds, TAU),
+        camera_position,
+        DEFAULT_CAMERA_FORWARD,
+        light_world_position
+    );
+}
+
 // draws one frame of the demo: shaded level 0, wireframe 0 up to the top level, then shaded back down
 static void draw_demo_frame(
     const subdivision_cache *subdivisions,
@@ -161,17 +186,7 @@ static void draw_demo_frame(
     }
 
     // time steps by loop over frame count, so the last frame leads exactly into the first
-    double seconds = loop_seconds * frame / frame_count;
-    draw_scene(
-        subdivision_level_buffers(subdivisions, level)->gpu_mesh_id,
-        wireframe,
-        (float)fmod(INITIAL_MODEL_ANGLE_X + MODEL_ROTATE_SPEED_X * seconds, TAU),
-        (float)fmod(INITIAL_MODEL_ANGLE_Y + MODEL_ROTATE_SPEED_Y * seconds, TAU),
-        (float)fmod(INITIAL_MODEL_ANGLE_Z + MODEL_ROTATE_SPEED_Z * seconds, TAU),
-        camera_position,
-        DEFAULT_CAMERA_FORWARD,
-        light_world_position
-    );
+    draw_loop_frame(subdivisions, level, wireframe, loop_seconds * frame / frame_count, camera_position, light_world_position);
 }
 
 // renders one exact rotation loop to numbered ppm frames in dir, with the fps the title bar would show in fps.txt
@@ -273,6 +288,90 @@ static int record_demo(
     return ok;
 }
 
+// orders two frame times for qsort
+static int compare_doubles(const void *a, const void *b) {
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// times every subdivision build, then draws each level shaded and in wireframe over one rotation loop and prints gpu and wall frame times
+static int run_benchmark(
+    subdivision_cache *subdivisions,
+    point camera_position,
+    point light_world_position
+) {
+    double loop_seconds = rotation_loop_seconds();
+    int framebuffer_width = 0;
+    int framebuffer_height = 0;
+    renderer_framebuffer_size(&framebuffer_width, &framebuffer_height);
+    printf("framebuffer %dx%d px, %d warm-up and %d timed frames per case\n", framebuffer_width, framebuffer_height, BENCH_WARMUP_FRAMES, BENCH_FRAMES);
+
+    int top_level = 0;
+    while (top_level < MAX_SUBDIVISION_LEVEL) {
+        double start = glfwGetTime();
+        if (!ensure_subdivision_level(subdivisions, top_level + 1)) break;
+        top_level++;
+        printf("build level %d: %.1f ms\n", top_level, (glfwGetTime() - start) * MS_PER_SECOND);
+    }
+
+    double *frame_ms = malloc(BENCH_FRAMES * sizeof(double));
+    if (!frame_ms) {
+        fprintf(stderr, "error: could not allocate %d frame times\n", BENCH_FRAMES);
+        return 0;
+    }
+
+    for (int level = 0; level <= top_level; level++) {
+        for (int wireframe = 0; wireframe <= 1; wireframe++) {
+            // throughput pass: frames per second of wall time, as the title bar shows, after warm-up fills the gpu queue
+            double start = 0.0;
+            for (int i = -BENCH_WARMUP_FRAMES; i < BENCH_FRAMES; i++) {
+                if (i == 0) start = glfwGetTime();
+                if (events_quit()) {
+                    free(frame_ms);
+                    fprintf(stderr, "error: benchmark stopped before it finished\n");
+                    return 0;
+                }
+                int frame = i < 0 ? i + BENCH_WARMUP_FRAMES : i;
+                draw_loop_frame(subdivisions, level, wireframe, loop_seconds * frame / BENCH_FRAMES, camera_position, light_world_position);
+                update_display();
+            }
+            double wall_ms = (glfwGetTime() - start) * MS_PER_SECOND / BENCH_FRAMES;
+
+            // gpu pass: each draw timed on the gpu; waiting for each result stalls the queue, so wall time comes from the pass above
+            for (int i = 0; i < BENCH_FRAMES; i++) {
+                if (events_quit()) {
+                    free(frame_ms);
+                    fprintf(stderr, "error: benchmark stopped before it finished\n");
+                    return 0;
+                }
+                if (!renderer_begin_gpu_timer()) {
+                    free(frame_ms);
+                    return 0;
+                }
+                draw_loop_frame(subdivisions, level, wireframe, loop_seconds * i / BENCH_FRAMES, camera_position, light_world_position);
+                frame_ms[i] = renderer_end_gpu_timer_ms();
+                update_display();
+            }
+            qsort(frame_ms, BENCH_FRAMES, sizeof(double), compare_doubles);
+            double gpu_median_ms = (frame_ms[BENCH_FRAMES / 2 - 1] + frame_ms[BENCH_FRAMES / 2]) / 2.0;
+
+            printf(
+                "level %d %-9s %8d triangles: gpu median %.3f ms, wall %.3f ms per frame, %.0f fps\n",
+                level,
+                wireframe ? "wireframe" : "shaded",
+                subdivision_level_buffers(subdivisions, level)->triangle_count,
+                gpu_median_ms,
+                wall_ms,
+                MS_PER_SECOND / wall_ms
+            );
+        }
+    }
+
+    free(frame_ms);
+    return 1;
+}
+
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
     // fall back to a default model if none is given
@@ -319,6 +418,14 @@ int main(int argc, char *argv[]) {
         quit_renderer();
         free_mesh(&loaded_mesh);
         return recorded ? 0 : 1;
+    }
+
+    if (getenv(BENCH_ENV_VAR)) {
+        int benchmarked = run_benchmark(&subdivisions, default_camera_position, fixed_world_light_position);
+        free_subdivision_cache(&subdivisions);
+        quit_renderer();
+        free_mesh(&loaded_mesh);
+        return benchmarked ? 0 : 1;
     }
 
     // track frame time for frame-rate independent camera movement

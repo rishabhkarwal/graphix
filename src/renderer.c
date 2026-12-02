@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include <GLFW/glfw3.h>
+#include <OpenGL/glext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -18,6 +19,7 @@
 #define VIEWPORT_HALF_SCALE 0.5f
 #define FPS_UPDATE_INTERVAL_SECONDS 1.0
 #define WINDOW_TITLE_BUFFER_SIZE 64
+#define NANOSECONDS_PER_MILLISECOND 1000000.0
 
 typedef struct {
     GLuint vbo_positions;
@@ -41,6 +43,7 @@ static double last_cursor_y = 0.0;
 static int was_left_mouse_down = 0;
 
 static GLuint shader_program = 0;
+static GLuint gpu_timer_query = 0;
 static GLint position_attr = -1;
 static GLint normal_attr = -1;
 static GLint viewport_half_uniform = -1;
@@ -315,6 +318,8 @@ void quit_renderer(void) {
     }
 
     if (shader_program) glDeleteProgram(shader_program);
+    if (gpu_timer_query) glDeleteQueries(1, &gpu_timer_query);
+    gpu_timer_query = 0;
     if (meshes) free(meshes);
 
     meshes = NULL;
@@ -369,6 +374,34 @@ float get_scroll_offset(void) {
     float result = scroll_offset;
     scroll_offset = 0.0f;
     return result;
+}
+
+// writes the framebuffer size in pixels, which is a multiple of the window size on retina displays
+void renderer_framebuffer_size(int *out_width, int *out_height) {
+    *out_width = 0;
+    *out_height = 0;
+    if (screen) glfwGetFramebufferSize(screen, out_width, out_height);
+}
+
+// starts timing gpu work, creating the query on first use
+int renderer_begin_gpu_timer(void) {
+    if (!gpu_timer_query) {
+        glGenQueries(1, &gpu_timer_query);
+        if (!gpu_timer_query) {
+            fprintf(stderr, "error: could not create a gpu timer query\n");
+            return 0;
+        }
+    }
+    glBeginQuery(GL_TIME_ELAPSED_EXT, gpu_timer_query);
+    return 1;
+}
+
+// stops timing gpu work and waits for the result in milliseconds
+double renderer_end_gpu_timer_ms(void) {
+    glEndQuery(GL_TIME_ELAPSED_EXT);
+    GLuint64EXT nanoseconds = 0;
+    glGetQueryObjectui64vEXT(gpu_timer_query, GL_QUERY_RESULT, &nanoseconds);
+    return (double)nanoseconds / NANOSECONDS_PER_MILLISECOND;
 }
 
 // captures the back buffer and writes it as a binary ppm image

@@ -22,6 +22,7 @@ make
 ./graphix <model>          # loads models/<model>.obj
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
 make demo MODEL=<model>    # renders one loop in a macos window frame to var/demo/<model>.webp
+make bench MODEL=<model>   # times builds and frames per subdivision level to var/bench/<model>.txt
 ```
 
 ## Controls

@@ -10,6 +10,7 @@ OUTPUT = graphix
 MODEL ?= cube
 SHOT_DIR ?= var/shots
 DEMO_DIR ?= var/demo
+BENCH_DIR ?= var/bench
 
 all: $(OUTPUT)
 
@@ -30,7 +31,11 @@ shot: $(OUTPUT)
 demo: $(OUTPUT)
 	./scripts/demo.sh $(MODEL) $(DEMO_DIR)
 
+# times subdivision builds and per-level frame times for MODEL, written to BENCH_DIR/MODEL.txt
+bench: $(OUTPUT)
+	./scripts/bench.sh $(MODEL) $(BENCH_DIR)
+
 clean:
 	rm -f $(OBJECTS) $(OUTPUT)
 
-.PHONY: all run shot demo clean
+.PHONY: all run shot demo bench clean

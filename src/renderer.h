@@ -11,6 +11,9 @@ int key_down(int key);
 void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y);
 float get_scroll_offset(void);
 int renderer_capture_framebuffer_ppm(const char *path);
+void renderer_framebuffer_size(int *out_width, int *out_height);
+int renderer_begin_gpu_timer(void);
+double renderer_end_gpu_timer_ms(void);
 
 int renderer_upload_mesh(
     const point *positions,
