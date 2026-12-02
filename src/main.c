@@ -259,7 +259,8 @@ static int draw_scene(
         // the view matrix has no scale, so its second column is world up seen from the camera
         return renderer_trace_frame(
             light_camera_position.x, light_camera_position.y, light_camera_position.z,
-            view_matrix.m[0][1], view_matrix.m[1][1], view_matrix.m[2][1]
+            view_matrix.m[0][1], view_matrix.m[1][1], view_matrix.m[2][1],
+            stage != NULL
         );
     }
 

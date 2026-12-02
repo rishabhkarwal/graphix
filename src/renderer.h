@@ -61,7 +61,8 @@ void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha
 
 void renderer_trace_mesh(int mesh_id, const float *model_to_camera, int material, int r, int g, int b);
 void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b, float fade_start, float fade_end);
-int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z);
+// with backdrop_b set, camera rays that miss show the background colour instead of the sky, which still lights the scene
+int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z, int backdrop_b);
 
 // frame functions
 void fill_background(int r, int g, int b);

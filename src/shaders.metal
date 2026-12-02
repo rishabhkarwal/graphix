@@ -134,6 +134,8 @@ struct trace_frame {
     float2 depth_range;
     float2 jitter;
     float2 padding;
+    // rgb, and w above zero when camera rays that miss show it instead of the sky
+    float4 backdrop;
 };
 
 // what the first hit of a pixel's ray looks like, for the denoiser
@@ -255,13 +257,14 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     // diffuse hits sample the sun directly through any glass, so after one only a mirror bounce may find it again
     bool sun_visible = true;
     bool after_diffuse = false;
-    // a floor seen far off fades into the horizon haze, so its edge never shows
+    // a floor seen far off fades into the horizon, so its edge never shows
     float floor_fade = 0.0;
     float3 horizon = float3(0.0);
 
     for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
         auto hit = closest.intersect(ray(origin, direction, bounce == 0 ? 0.0 : RAY_OFFSET, FAR_DISTANCE), scene);
         if (hit.type == intersection_type::none) {
+            if (bounce == 0 && frame.backdrop.w > 0.0) return frame.backdrop.rgb;
             radiance += throughput * sky_radiance(direction, up);
             float cos_to_sun = dot(direction, normalize(light - origin));
             if (sun_visible && !after_diffuse && cos_to_sun >= cos_light) radiance += throughput * sun_radiance;
@@ -296,8 +299,8 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
 
         if (bounce == 0 && instance.fade.y > 0.0) {
             floor_fade = smoothstep(instance.fade.x, instance.fade.y, hit.distance);
-            horizon = sky_radiance(direction, up);
-            // past the fade the pixel is all haze, so the path stops there and the denoiser sees sky
+            horizon = frame.backdrop.w > 0.0 ? frame.backdrop.rgb : sky_radiance(direction, up);
+            // past the fade the pixel is all horizon, so the path stops there and the denoiser sees sky
             if (floor_fade >= 1.0) return horizon;
         }
 

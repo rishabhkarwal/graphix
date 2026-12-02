@@ -124,6 +124,7 @@ typedef struct {
     float depth_range[2];
     float jitter[2];
     float padding[2];
+    float backdrop[4];
 } trace_frame;
 
 // everything a traced frame depends on, so an unchanged scene keeps adding to the same image
@@ -230,6 +231,7 @@ static id<CAMetalDrawable> frame_drawable = nil;
 static id<MTLCommandBuffer> frame_commands = nil;
 static id<MTLRenderCommandEncoder> frame_encoder = nil;
 static int frame_committed = 0;
+static int background_rgb[RGB_COMPONENT_COUNT] = {0};
 
 // returns a pipeline drawing into the layer with depth and stencil, with alpha blending for the shadow
 static id<MTLRenderPipelineState> create_pipeline(id<MTLLibrary> library, NSString *fragment_name) {
@@ -883,6 +885,9 @@ void fill_background(int r, int g, int b) {
     @autoreleasepool {
         // a frame left open by a caller that never presented is sent without being shown
         if (frame_commands && !frame_committed) commit_frame();
+        background_rgb[0] = r;
+        background_rgb[1] = g;
+        background_rgb[2] = b;
 
         frame_drawable = [metal_layer nextDrawable];
         if (!frame_drawable) {
@@ -1172,7 +1177,7 @@ static void encode_tone_map(id<MTLComputeCommandEncoder> encoder, id<MTLTexture>
         threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
 }
 
-int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z) {
+int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z, int backdrop_b) {
     @autoreleasepool {
         trace_scene scene = trace_pending;
         trace_pending.instance_count = 0;
@@ -1273,6 +1278,10 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.depth_range[0] = RENDER_NEAR_DEPTH;
         frame.depth_range[1] = RENDERER_FAR_DEPTH;
         frame.sample_count = TRACE_SAMPLES_PER_FRAME;
+        frame.backdrop[0] = srgb_to_linear(background_rgb[0]);
+        frame.backdrop[1] = srgb_to_linear(background_rgb[1]);
+        frame.backdrop[2] = srgb_to_linear(background_rgb[2]);
+        frame.backdrop[3] = backdrop_b ? 1.0f : 0.0f;
         MTLSize group = MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1);
 
         id<MTLComputeCommandEncoder> trace = [frame_commands computeCommandEncoder];
