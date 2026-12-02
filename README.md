@@ -1,8 +1,9 @@
 # Graphix
 
-![Demo](docs/demo.gif)
-
-<sub><i>screen recording roughly halves the fps shown in the gif</i></sub>
+<p align="center">
+  <img src="docs/demo.gif" width="480" alt="cube rotating through wireframe and shaded subdivision levels">
+  <br><sub><i>screen recording roughly halves the fps shown in the gif</i></sub>
+</p>
 
 ## Dependencies
 
@@ -28,14 +29,14 @@ make gif MODEL=<model>     # screen records one loop to var/gifs/<model>.gif
 
 | Key | Action |
 | --- | --- |
-| **ESC** | Close window |
-| **SPACE** | Toggle wireframe |
-| **W/A/S/D/Q/E** | Move camera in space |
-| **Left Click + Drag** | Pan camera |
-| **Scroll** | Zoom in/out |
-| **R** | Reset camera to default position |
-| **+** | Increase subdivision level |
-| **-** | Decrease subdivision level |
+| <kbd>Esc</kbd> | Close window |
+| <kbd>Space</kbd> | Toggle wireframe |
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space |
+| <kbd>Left click</kbd> + drag | Pan camera |
+| Scroll | Zoom in/out |
+| <kbd>R</kbd> | Reset camera to default position |
+| <kbd>+</kbd> | Increase subdivision level |
+| <kbd>-</kbd> | Decrease subdivision level |
 
 
 ## Requirements
