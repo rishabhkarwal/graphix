@@ -58,7 +58,8 @@
 #define TRACE_INSTANCES_SLOT 1
 #define TRACE_SCENE_SLOT 2
 #define TRACE_SUM_TEXTURE_SLOT 0
-#define TRACE_OUTPUT_TEXTURE_SLOT 1
+#define TONE_MAP_INPUT_TEXTURE_SLOT 0
+#define TONE_MAP_OUTPUT_TEXTURE_SLOT 1
 
 static const float RENDER_NEAR_DEPTH = 0.05f;
 static const float RENDER_FAR_DEPTH = 200.0f;
@@ -154,6 +155,7 @@ static NSMutableArray<id> *meshes = nil;
 
 // path tracing state: the scene being gathered this frame, the last traced one and its running sum
 static id<MTLComputePipelineState> trace_pipeline = nil;
+static id<MTLComputePipelineState> tone_map_pipeline = nil;
 static id<MTLTexture> trace_sum_texture = nil;
 static trace_scene trace_pending;
 static trace_scene trace_previous;
@@ -232,6 +234,12 @@ static int create_render_state(void) {
     trace_pipeline = trace_function ? [device newComputePipelineStateWithFunction:trace_function error:&error] : nil;
     if (!trace_pipeline) {
         fprintf(stderr, "error: could not create the trace pipeline: %s\n", error ? error.localizedDescription.UTF8String : "no trace_kernel");
+        return 0;
+    }
+    id<MTLFunction> tone_map_function = [library newFunctionWithName:@"tone_map_kernel"];
+    tone_map_pipeline = tone_map_function ? [device newComputePipelineStateWithFunction:tone_map_function error:&error] : nil;
+    if (!tone_map_pipeline) {
+        fprintf(stderr, "error: could not create the tone map pipeline: %s\n", error ? error.localizedDescription.UTF8String : "no tone_map_kernel");
         return 0;
     }
     return 1;
@@ -371,6 +379,7 @@ void quit_renderer(void) {
         shadow_state = nil;
         depth_stencil_texture = nil;
         trace_pipeline = nil;
+        tone_map_pipeline = nil;
         trace_sum_texture = nil;
         for (int i = 0; i < MAX_DRAWABLES_IN_FLIGHT; i++) {
             trace_descriptor_buffers[i] = nil;
@@ -1039,7 +1048,11 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
             [trace useResource:normal_buffers[i] usage:MTLResourceUsageRead];
         }
         [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
-        [trace setTexture:output atIndex:TRACE_OUTPUT_TEXTURE_SLOT];
+        [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1)
+            threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
+        [trace setComputePipelineState:tone_map_pipeline];
+        [trace setTexture:trace_sum_texture atIndex:TONE_MAP_INPUT_TEXTURE_SLOT];
+        [trace setTexture:output atIndex:TONE_MAP_OUTPUT_TEXTURE_SLOT];
         [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1)
             threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
         [trace endEncoding];

@@ -332,8 +332,7 @@ kernel void trace_kernel(
     constant trace_frame &frame [[buffer(0)]],
     constant trace_instance *instances [[buffer(1)]],
     instance_acceleration_structure scene [[buffer(2)]],
-    texture2d<float, access::read_write> sum [[texture(0)]],
-    texture2d<float, access::write> output [[texture(1)]]
+    texture2d<float, access::read_write> sum [[texture(0)]]
 ) {
     if (pixel.x >= frame.size.x || pixel.y >= frame.size.y) return;
 
@@ -344,8 +343,18 @@ kernel void trace_kernel(
         total += float4(trace_path(pixel, frame, instances, scene, seed), 1.0);
     }
     sum.write(total, pixel);
+}
+
+// maps a sum of linear radiance, divided by its weight in alpha, to the display
+kernel void tone_map_kernel(
+    uint2 pixel [[thread_position_in_grid]],
+    texture2d<float, access::read> radiance [[texture(0)]],
+    texture2d<float, access::write> output [[texture(1)]]
+) {
+    if (pixel.x >= output.get_width() || pixel.y >= output.get_height()) return;
 
     // filmic curve after narkowicz 2015, then the srgb transfer the unorm drawable expects
+    float4 total = radiance.read(pixel);
     float3 x = total.rgb / total.w;
     float3 mapped = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
     float3 encoded = select(1.055 * pow(mapped, 1.0 / 2.4) - 0.055, mapped * 12.92, mapped <= 0.0031308);
