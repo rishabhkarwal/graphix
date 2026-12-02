@@ -95,6 +95,8 @@ constant float GRID_HALF_WIDTH = 0.015;
 // light arriving from the whole sun on a surface facing it, so its size changes only how soft shadows are
 constant float SUN_IRRADIANCE = 4.0;
 constant float SAMPLE_CLAMP = 16.0;
+// after a diffuse bounce a mirror path can only find the sun by chance, so it sees a wider, dimmer sun with the same irradiance
+constant float CAUSTIC_SUN_HALF_ANGLE = 0.4;
 constant float3 SKY_ZENITH = float3(0.30, 0.36, 0.45);
 constant float3 SKY_HORIZON = float3(0.55, 0.55, 0.55);
 constant float3 SKY_GROUND = float3(0.06, 0.06, 0.06);
@@ -232,6 +234,8 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     float3 light = frame.light_camera.xyz;
     float cos_light = frame.light_camera.w;
     float sun_radiance = SUN_IRRADIANCE / (2.0 * PI_F * (1.0 - cos_light));
+    float cos_caustic_sun = cos(CAUSTIC_SUN_HALF_ANGLE);
+    float caustic_sun_radiance = SUN_IRRADIANCE / (2.0 * PI_F * (1.0 - cos_caustic_sun));
 
     intersector<triangle_data, instancing> closest;
     closest.assume_geometry_type(geometry_type::triangle);
@@ -241,12 +245,15 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     float3 throughput = float3(1.0);
     // diffuse hits sample the sun directly through any glass, so after one only a mirror bounce may find it again
     bool sun_visible = true;
+    bool after_diffuse = false;
 
     for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
         auto hit = closest.intersect(ray(origin, direction, bounce == 0 ? 0.0 : RAY_OFFSET, FAR_DISTANCE), scene);
         if (hit.type == intersection_type::none) {
             radiance += throughput * sky_radiance(direction, up);
-            if (sun_visible && dot(direction, normalize(light - origin)) >= cos_light) radiance += throughput * sun_radiance;
+            float cos_to_sun = dot(direction, normalize(light - origin));
+            if (sun_visible && !after_diffuse && cos_to_sun >= cos_light) radiance += throughput * sun_radiance;
+            if (sun_visible && after_diffuse && cos_to_sun >= cos_caustic_sun) radiance += throughput * caustic_sun_radiance;
             break;
         }
 
@@ -338,6 +345,7 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
         if (dot(direction, outside) <= 0.0) break;
         origin = position;
         sun_visible = false;
+        after_diffuse = true;
 
         if (bounce >= ROULETTE_FROM_BOUNCE) {
             float survival = max(MIN_SURVIVAL, min(1.0, max(throughput.r, max(throughput.g, throughput.b))));
