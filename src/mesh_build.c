@@ -13,6 +13,8 @@
 #define EDGE_BUCKET_MIN_COUNT 17LL
 #define SUBDIVIDED_TRIANGLES_PER_TRIANGLE 4
 #define MAX_SUBDIVIDED_TRIANGLES 3000000
+#define CHILD_EDGES_PER_EDGE 2
+#define INTERIOR_EDGES_PER_TRIANGLE 3
 
 // ensures triangle winding is outward after centring
 void orient_mesh_triangles_outward(const point *points, triangle *triangles, int triangle_count) {
@@ -228,19 +230,31 @@ int build_subdivided_mesh_buffers(const mesh_buffers *previous, mesh_buffers *ne
     next->point_count = previous->point_count + source_edge_count;
     next->triangle_count = previous->triangle_count * SUBDIVIDED_TRIANGLES_PER_TRIANGLE;
 
+    // every edge splits in two and every triangle adds three interior edges that no other triangle shares,
+    // so the new edge list is written directly instead of deduplicated through a hash table
+    long long next_edge_count = (long long)source_edge_count * CHILD_EDGES_PER_EDGE
+        + (long long)previous->triangle_count * INTERIOR_EDGES_PER_TRIANGLE;
+    if (next_edge_count > INT_MAX) return 0;
+    next->edge_count = (int)next_edge_count;
+
     next->points = malloc((size_t)next->point_count * sizeof(point));
     next->triangles = malloc((size_t)next->triangle_count * sizeof(triangle));
-    if (!next->points || !next->triangles) return 0;
+    next->edges = malloc((size_t)next->edge_count * sizeof(edge));
+    if (!next->points || !next->triangles || !next->edges) return 0;
 
     for (int i = 0; i < previous->point_count; i++) {
         next->points[i] = previous->points[i];
     }
 
-    // one new point per edge, indexed after the existing points in edge order
+    // one new point per edge, indexed after the existing points in edge order; the midpoint index is above both ends,
+    // so each child edge is already in start < end order
     for (int i = 0; i < source_edge_count; i++) {
         int a = source_edges[i].start;
         int b = source_edges[i].end;
-        next->points[previous->point_count + i] = midpoint(previous->points[a], previous->points[b]);
+        int middle = previous->point_count + i;
+        next->points[middle] = midpoint(previous->points[a], previous->points[b]);
+        next->edges[i * CHILD_EDGES_PER_EDGE + 0] = (edge){a, middle};
+        next->edges[i * CHILD_EDGES_PER_EDGE + 1] = (edge){b, middle};
     }
 
     int bucket_count = edge_bucket_count_for_items(source_edge_count);
@@ -287,12 +301,15 @@ int build_subdivided_mesh_buffers(const mesh_buffers *previous, mesh_buffers *ne
         next->triangles[out_triangle_index++] = (triangle){ab_index, t.b, bc_index};
         next->triangles[out_triangle_index++] = (triangle){ca_index, bc_index, t.c};
         next->triangles[out_triangle_index++] = (triangle){ab_index, bc_index, ca_index};
+
+        edge *interior = &next->edges[source_edge_count * CHILD_EDGES_PER_EDGE + i * INTERIOR_EDGES_PER_TRIANGLE];
+        interior[0] = ab_index < bc_index ? (edge){ab_index, bc_index} : (edge){bc_index, ab_index};
+        interior[1] = bc_index < ca_index ? (edge){bc_index, ca_index} : (edge){ca_index, bc_index};
+        interior[2] = ca_index < ab_index ? (edge){ca_index, ab_index} : (edge){ab_index, ca_index};
     }
 
     free(next_indices);
     free(buckets);
-
-    if (!build_mesh_unique_edges(next->triangles, next->triangle_count, &next->edges, &next->edge_count)) return 0;
 
     next->gpu_mesh_id = renderer_upload_mesh(
         next->points,
