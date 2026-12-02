@@ -1,9 +1,10 @@
 #include "loader.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define INITIAL_MESH_CAPACITY 1024
-#define OBJ_LINE_BUFFER_SIZE 256
+#define OBJ_LINE_BUFFER_SIZE 4096
 #define MAX_FACE_VERTEX_COUNT 64
 #define DYNAMIC_ARRAY_GROWTH_FACTOR 2
 #define OBJ_PREFIX_OFFSET 2
@@ -28,9 +29,20 @@ mesh load_obj(const char *filename) {
     triangle *triangles = malloc(triangle_cap * sizeof(triangle));
     
     int point_count = 0, edge_count = 0, triangle_count = 0, face_count = 0;
+    int line_number = 0;
+    const char *failure = NULL;
     
     char line[OBJ_LINE_BUFFER_SIZE];
-    while (fgets(line, sizeof(line), f)) {
+    while (!failure && fgets(line, sizeof(line), f)) {
+        line_number++;
+
+        // a line cut by the buffer would drop the rest of a face and leave a hole in the surface
+        size_t length = strlen(line);
+        if (length == sizeof(line) - 1 && line[length - 1] != '\n' && !feof(f)) {
+            failure = "line is longer than the read buffer";
+            break;
+        }
+
         if (line[0] == 'v' && line[1] == ' ') {
             // parse vertex: v ...
             float x, y, z;
@@ -71,7 +83,11 @@ mesh load_obj(const char *filename) {
                         index = point_count + raw_index;
                     }
 
-                    if (index >= 0 && index < point_count && count < MAX_FACE_VERTEX_COUNT) {
+                    if (index >= 0 && index < point_count) {
+                        if (count == MAX_FACE_VERTEX_COUNT) {
+                            failure = "face has more vertices than the parser accepts";
+                            break;
+                        }
                         v[count++] = index;
                     }
                 }
@@ -108,6 +124,14 @@ mesh load_obj(const char *filename) {
         }
     }
     fclose(f);
+
+    if (failure) {
+        fprintf(stderr, "error: '%s' line %d: %s\n", filename, line_number, failure);
+        free(points);
+        free(edges);
+        free(triangles);
+        return m;
+    }
     
     // trim arrays perfectly to size to save memory
     m.point_count = point_count;
