@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# usage: scripts/shot.sh <model> <output/>
+# usage: scripts/shot.sh <model> <output/> [drop_seconds]
 # renders one frame of models/<model>.obj to <output/><model>.png and exits
+# with drop_seconds, renders the model that many seconds after a drop to <output/><model>-<drop_seconds>s.png
 # kills the renderer after 15 s so a hung window cannot block the caller
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    echo "usage: $0 <model> <output/>" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "usage: $0 <model> <output/> [drop_seconds]" >&2
     exit 2
 fi
 
 model="$1"
 output_dir="${2%/}"
-ppm="$output_dir/$model.ppm"
-png="$output_dir/$model.png"
+name="$model"
+if [[ $# -eq 3 ]]; then
+    export GRAPHIX_DROP_SECONDS="$3"
+    name="$model-${3}s"
+fi
+ppm="$output_dir/$name.ppm"
+png="$output_dir/$name.png"
 mkdir -p "$output_dir"
 rm -f "$ppm" "$png"
 

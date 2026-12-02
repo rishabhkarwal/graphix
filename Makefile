@@ -3,11 +3,12 @@ CC = clang
 CFLAGS = -Wall -Wextra -O2 -std=c99 -I/opt/homebrew/include -DGL_SILENCE_DEPRECATION
 LDFLAGS = -L/opt/homebrew/lib -lglfw -framework OpenGL -lm
 
-SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision.c
+SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision.c src/physics.c src/floor.c
 OBJECTS = $(SOURCES:.c=.o)
 OUTPUT = graphix
 
 MODEL ?= cube
+DROP ?=
 SHOT_DIR ?= var/shots
 DEMO_DIR ?= var/demo
 BENCH_DIR ?= var/bench
@@ -23,9 +24,9 @@ $(OUTPUT): $(OBJECTS)
 run: $(OUTPUT)
 	./$(OUTPUT) $(MODEL)
 
-# renders one frame of MODEL to SHOT_DIR/MODEL.png and exits
+# renders one frame of MODEL to SHOT_DIR/MODEL.png and exits, or DROP seconds after a drop to SHOT_DIR/MODEL-DROPs.png
 shot: $(OUTPUT)
-	./scripts/shot.sh $(MODEL) $(SHOT_DIR)
+	./scripts/shot.sh $(MODEL) $(SHOT_DIR) $(DROP)
 
 # renders one loop of MODEL with a subdivision sweep in a macos window frame to DEMO_DIR/MODEL.webp
 demo: $(OUTPUT)

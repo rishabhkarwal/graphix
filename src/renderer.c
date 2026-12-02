@@ -24,6 +24,11 @@
 #define FACE_NORMAL_TEXTURE_UNIT 0
 #define NORMAL_EPSILON 0.000001f
 #define NORMAL_FALLBACK_Z 1.0f
+#define STENCIL_BITS 8
+#define NO_PAN 0.0f
+#define OPAQUE_ALPHA 1.0f
+#define STENCIL_UNTOUCHED 0
+#define STENCIL_ALL_BITS 0xFF
 
 typedef struct {
     GLuint vao_triangles;
@@ -63,12 +68,14 @@ static GLint wire_colour_uniform = -1;
 static GLint projection_scale_uniform = -1;
 static GLint lighting_mix_uniform = -1;
 static GLint light_camera_uniform = -1;
+static GLint flat_alpha_uniform = -1;
 
 static const float RENDER_NEAR_DEPTH = 0.05f;
 static const float RENDER_FAR_DEPTH = 200.0f;
 static const float RENDER_PROJECTION_SCALE = 800.0f;
 static const float RENDER_AMBIENT_LIGHT = 0.15f;
 static const float RENDER_DIFFUSE_LIGHT_SCALE = 0.85f;
+static const float SHADOW_RGB[RGB_COMPONENT_COUNT] = {0.0f, 0.0f, 0.0f};
 
 static gpu_mesh *meshes = NULL;
 static int mesh_count = 0;
@@ -108,13 +115,14 @@ static const char *fragment_shader_source =
     "uniform int u_use_lighting;\n"
     "uniform vec3 u_base_colour;\n"
     "uniform vec3 u_wire_colour;\n"
+    "uniform float u_flat_alpha;\n"
     "uniform mat4 u_model_to_camera;\n"
     "uniform samplerBuffer u_face_normals;\n"
     "in vec3 v_camera_pos;\n"
     "out vec4 frag_colour;\n"
     "void main() {\n"
     "  if (u_use_lighting == 0) {\n"
-    "    frag_colour = vec4(u_wire_colour, 1.0);\n"
+    "    frag_colour = vec4(u_wire_colour, u_flat_alpha);\n"
     "    return;\n"
     "  }\n"
     "  // triangles share vertices, so the flat normal comes per triangle from a buffer rather than per vertex\n"
@@ -271,6 +279,8 @@ int init_renderer(int width, int height, const char *title) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, GL_CONTEXT_MINOR_VERSION);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    // the drop shadow uses the stencil buffer to darken each pixel once
+    glfwWindowHint(GLFW_STENCIL_BITS, STENCIL_BITS);
     screen = glfwCreateWindow(width, height, title, NULL, NULL);
     if (!screen) {
         fprintf(stderr, "error: could not create an opengl %d.%d core window\n", GL_CONTEXT_MAJOR_VERSION, GL_CONTEXT_MINOR_VERSION);
@@ -287,6 +297,13 @@ int init_renderer(int width, int height, const char *title) {
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glClearDepth(1.0);
+
+    GLint stencil_bits = 0;
+    glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencil_bits);
+    if (stencil_bits < STENCIL_BITS) {
+        fprintf(stderr, "error: the window has %d stencil bits, %d needed\n", stencil_bits, STENCIL_BITS);
+        return 0;
+    }
 
     shader_program = create_shader_program();
     if (!shader_program) return 0;
@@ -306,6 +323,7 @@ int init_renderer(int width, int height, const char *title) {
     projection_scale_uniform = glGetUniformLocation(shader_program, "u_projection_scale");
     lighting_mix_uniform = glGetUniformLocation(shader_program, "u_lighting_mix");
     light_camera_uniform = glGetUniformLocation(shader_program, "u_light_camera");
+    flat_alpha_uniform = glGetUniformLocation(shader_program, "u_flat_alpha");
     
     // set scroll callback for camera zoom
     glfwSetScrollCallback(screen, scroll_callback);
@@ -610,6 +628,7 @@ void renderer_draw_mesh(
     glUniform3f(light_camera_uniform, light_camera_x, light_camera_y, light_camera_z);
     glUniform3f(base_colour_uniform, base_r / COLOUR_MAX_COMPONENT, base_g / COLOUR_MAX_COMPONENT, base_b / COLOUR_MAX_COMPONENT);
     glUniform3f(wire_colour_uniform, wire_r / COLOUR_MAX_COMPONENT, wire_g / COLOUR_MAX_COMPONENT, wire_b / COLOUR_MAX_COMPONENT);
+    glUniform1f(flat_alpha_uniform, OPAQUE_ALPHA);
 
     if (wireframe) {
         glUniform1i(use_lighting_uniform, 0);
@@ -632,11 +651,45 @@ void renderer_draw_mesh(
     glUseProgram(0);
 }
 
-// clears colour and depth buffers for a new frame
+// draws a mesh flattened by model_to_camera as a flat black shadow that darkens each pixel once
+void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha) {
+    if (mesh_id < 0 || mesh_id >= mesh_count || !model_to_camera) return;
+
+    gpu_mesh *mesh = &meshes[mesh_id];
+    if (!mesh->in_use) return;
+
+    glUseProgram(shader_program);
+    glUniformMatrix4fv(model_to_camera_uniform, 1, GL_TRUE, model_to_camera);
+    glUniform2f(viewport_half_uniform, screen_width * VIEWPORT_HALF_SCALE, screen_height * VIEWPORT_HALF_SCALE);
+    glUniform2f(depth_range_uniform, RENDER_NEAR_DEPTH, RENDER_FAR_DEPTH);
+    glUniform1f(projection_scale_uniform, RENDER_PROJECTION_SCALE);
+    glUniform2f(pan_uniform, NO_PAN, NO_PAN);
+    glUniform1i(use_lighting_uniform, 0);
+    glUniform3f(wire_colour_uniform, SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2]);
+    glUniform1f(flat_alpha_uniform, alpha);
+
+    // a flattened closed mesh covers most pixels twice, so the stencil lets only the first blend through
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, STENCIL_UNTOUCHED, STENCIL_ALL_BITS);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+    // flattening turns about half the triangles over, so both windings must draw; depth writes stay off as the shadow occludes nothing
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+
+    glBindVertexArray(mesh->vao_triangles);
+    glDrawElements(GL_TRIANGLES, mesh->triangle_index_count, GL_UNSIGNED_INT, (const void *)0);
+
+    glDepthMask(GL_TRUE);
+    glDisable(GL_STENCIL_TEST);
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+// clears colour, depth and stencil buffers for a new frame
 void fill_background(int r, int g, int b) {
     // clears screen using the given rgb colour
     glClearColor(r / COLOUR_MAX_COMPONENT, g / COLOUR_MAX_COMPONENT, b / COLOUR_MAX_COMPONENT, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
 // presents the frame and updates fps in the title bar

@@ -4,6 +4,7 @@
 #define MAT4_DIMENSION 4
 #define VECTOR_NORMALISE_EPSILON 0.000001f
 #define MIDPOINT_SCALE 0.5f
+#define HALF_ANGLE 0.5f
 
 static const point WORLD_UP_VECTOR = {0.0f, 1.0f, 0.0f, 0.0f};
 static const point FORWARD_FALLBACK_VECTOR = {0.0f, 0.0f, 1.0f, 0.0f};
@@ -151,6 +152,93 @@ point midpoint(point a, point b) {
         (a.z + b.z) * MIDPOINT_SCALE,
         1.0f
     };
+}
+
+// returns the orientation of build_transform_matrix for the same angles, rz * ry * rx
+quaternion quaternion_from_euler(float pitch, float yaw, float roll) {
+    quaternion qx = {cosf(pitch * HALF_ANGLE), sinf(pitch * HALF_ANGLE), 0.0f, 0.0f};
+    quaternion qy = {cosf(yaw * HALF_ANGLE), 0.0f, sinf(yaw * HALF_ANGLE), 0.0f};
+    quaternion qz = {cosf(roll * HALF_ANGLE), 0.0f, 0.0f, sinf(roll * HALF_ANGLE)};
+    return quaternion_multiply(qz, quaternion_multiply(qy, qx));
+}
+
+// returns the hamilton product a * b, which rotates by b then by a
+quaternion quaternion_multiply(quaternion a, quaternion b) {
+    return (quaternion){
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    };
+}
+
+// returns the inverse rotation of a unit quaternion
+quaternion quaternion_conjugate(quaternion q) {
+    return (quaternion){q.w, -q.x, -q.y, -q.z};
+}
+
+// scales a quaternion to unit length, or returns the identity if it is near zero
+quaternion quaternion_normalise(quaternion q) {
+    float length = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (length <= VECTOR_NORMALISE_EPSILON) return (quaternion){1.0f, 0.0f, 0.0f, 0.0f};
+    return (quaternion){q.w / length, q.x / length, q.y / length, q.z / length};
+}
+
+// advances an orientation by a world-space angular velocity in rad/s over the given seconds
+quaternion quaternion_integrate(quaternion q, point angular_velocity, float seconds) {
+    // dq/dt = 0.5 * (0, w) * q, then renormalise to stop drift off the unit sphere
+    quaternion spin = quaternion_multiply(
+        (quaternion){0.0f, angular_velocity.x, angular_velocity.y, angular_velocity.z},
+        q
+    );
+    float scale = HALF_ANGLE * seconds;
+    return quaternion_normalise((quaternion){
+        q.w + spin.w * scale,
+        q.x + spin.x * scale,
+        q.y + spin.y * scale,
+        q.z + spin.z * scale
+    });
+}
+
+// builds a transform that rotates points about the pivot, then moves the pivot to the position
+mat4 build_rigid_transform_matrix(quaternion orientation, point position, point pivot) {
+    float w = orientation.w, x = orientation.x, y = orientation.y, z = orientation.z;
+    mat4 out = mat4_identity();
+
+    out.m[0][0] = 1.0f - 2.0f * (y * y + z * z);
+    out.m[0][1] = 2.0f * (x * y - w * z);
+    out.m[0][2] = 2.0f * (x * z + w * y);
+
+    out.m[1][0] = 2.0f * (x * y + w * z);
+    out.m[1][1] = 1.0f - 2.0f * (x * x + z * z);
+    out.m[1][2] = 2.0f * (y * z - w * x);
+
+    out.m[2][0] = 2.0f * (x * z - w * y);
+    out.m[2][1] = 2.0f * (y * z + w * x);
+    out.m[2][2] = 1.0f - 2.0f * (x * x + y * y);
+
+    out.m[0][3] = position.x - (out.m[0][0] * pivot.x + out.m[0][1] * pivot.y + out.m[0][2] * pivot.z);
+    out.m[1][3] = position.y - (out.m[1][0] * pivot.x + out.m[1][1] * pivot.y + out.m[1][2] * pivot.z);
+    out.m[2][3] = position.z - (out.m[2][0] * pivot.x + out.m[2][1] * pivot.y + out.m[2][2] * pivot.z);
+    return out;
+}
+
+// builds a matrix that flattens points onto the plane y = plane_height along a directional light
+mat4 build_planar_shadow_matrix(point towards_light, float plane_height) {
+    // each point slides along the light direction until it meets the plane, so x and z shift by height over slope
+    float slope_x = towards_light.x / towards_light.y;
+    float slope_z = towards_light.z / towards_light.y;
+    mat4 out = mat4_identity();
+
+    out.m[0][1] = -slope_x;
+    out.m[0][3] = slope_x * plane_height;
+
+    out.m[1][1] = 0.0f;
+    out.m[1][3] = plane_height;
+
+    out.m[2][1] = -slope_z;
+    out.m[2][3] = slope_z * plane_height;
+    return out;
 }
 
 // returns the maximum distance from origin to any mesh point

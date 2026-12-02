@@ -2,6 +2,8 @@
 #include "loader.h"
 #include "math_3D.h"
 #include "subdivision.h"
+#include "physics.h"
+#include "floor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -23,6 +25,7 @@
 #define BENCH_WARMUP_FRAMES 50
 #define BENCH_FRAMES 1000
 #define MS_PER_SECOND 1000.0
+#define DROP_ENV_VAR "GRAPHIX_DROP_SECONDS"
 
 #define PI 3.14159265359f
 #define TAU (2.0f * PI)
@@ -45,11 +48,30 @@
 #define MODEL_ROTATE_SPEED_Z 0.5f
 
 #define MODEL_TO_CAMERA_ARRAY_SIZE 16
+
+// drop mode lengths are in model radii, so every model gets the same framing; the radius stands for 0.5 m
+#define MODEL_RADIUS_METRES 0.5f
+#define FLOOR_DEPTH_RADII 2.5f
+#define FLOOR_HALF_SIZE_RADII 10.0f
+#define FLOOR_GRID_SPACING_RADII 1.0f
+#define FLOOR_GRID_LIFT_RADII 0.004f
+#define SHADOW_LIFT_RADII 0.008f
+#define SHADOW_MAX_ALPHA 0.6f
+#define SHADOW_FADE_RADII 4.0f
+#define DROP_LIGHT_DISTANCE_RADII 40.0f
+#define DROP_CAMERA_DISTANCE_RADII 7.0f
+#define DROP_CAMERA_TARGET_RADII 1.0f
+#define DROP_CAMERA_PITCH (-0.35f)
+#define SPIN_SAMPLE_SECONDS 0.01f
+#define SPIN_EPSILON 0.0000001f
+#define HALF 0.5f
 #define ZERO_PAN_OFFSET 0.0f
 
 static const int BACKGROUND_RGB[3] = {0, 0, 0};
 static const int ACCENT_RGB[3] = {255, 255, 255};
 static const int FACE_BASE_RGB[3] = {200, 200, 200};
+static const int FLOOR_RGB[3] = {60, 60, 60};
+static const int GRID_RGB[3] = {110, 110, 110};
 
 static const point WORLD_UP = {0.0f, 1.0f, 0.0f, 0.0f};
 static const point FORWARD_FALLBACK = {0.0f, 0.0f, 1.0f, 0.0f};
@@ -57,48 +79,20 @@ static const point RIGHT_FALLBACK = {1.0f, 0.0f, 0.0f, 0.0f};
 static const point CAMERA_CLAMP_FALLBACK = {0.0f, 0.0f, -1.0f, 0.0f};
 static const point ORIGIN_POSITION = {0.0f, 0.0f, 0.0f, 1.0f};
 static const point DEFAULT_CAMERA_FORWARD = {0.0f, 0.0f, 1.0f, 0.0f};
+static const point TOWARDS_DROP_LIGHT = {-0.4f, 1.0f, -0.3f, 0.0f};
 
-// clears the frame and draws one mesh at the given model angles from the given camera
-static void draw_scene(
-    int gpu_mesh_id,
-    int wireframe,
-    float model_angle_x,
-    float model_angle_y,
-    float model_angle_z,
-    point camera_position,
-    point camera_forward,
-    point light_world_position
-) {
-    // wipe previous frame with solid colour
-    fill_background(BACKGROUND_RGB[0], BACKGROUND_RGB[1], BACKGROUND_RGB[2]);
+// the floor and shadow drawn around a dropped model
+typedef struct {
+    int floor_mesh_id;
+    int shadow_mesh_id;
+    mat4 shadow_matrix;
+    float shadow_alpha;
+} drop_stage;
 
-    // build model and camera matrices, then combine to model-to-camera
-    mat4 model_matrix = build_transform_matrix(
-        model_angle_x,
-        model_angle_y,
-        model_angle_z,
-        ORIGIN_POSITION
-    );
-    mat4 view_matrix = build_look_at_matrix(
-        camera_position,
-        (point){
-            camera_position.x + camera_forward.x,
-            camera_position.y + camera_forward.y,
-            camera_position.z + camera_forward.z,
-            1.0f
-        }
-    );
-    mat4 model_to_camera = mat4_multiply(&view_matrix, &model_matrix);
-    point light_camera_position = (point){
-        view_matrix.m[0][0] * light_world_position.x + view_matrix.m[0][1] * light_world_position.y + view_matrix.m[0][2] * light_world_position.z + view_matrix.m[0][3] * light_world_position.w,
-        view_matrix.m[1][0] * light_world_position.x + view_matrix.m[1][1] * light_world_position.y + view_matrix.m[1][2] * light_world_position.z + view_matrix.m[1][3] * light_world_position.w,
-        view_matrix.m[2][0] * light_world_position.x + view_matrix.m[2][1] * light_world_position.y + view_matrix.m[2][2] * light_world_position.z + view_matrix.m[2][3] * light_world_position.w,
-        view_matrix.m[3][0] * light_world_position.x + view_matrix.m[3][1] * light_world_position.y + view_matrix.m[3][2] * light_world_position.z + view_matrix.m[3][3] * light_world_position.w
-    };
-
+// draws one mesh with the given model and camera matrices in shaded or wireframe mode
+static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_camera, point light_camera_position, const int base_rgb[3], const int wire_rgb[3]) {
     float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
-    mat4_to_array(&model_to_camera, model_to_camera_array);
-
+    mat4_to_array(model_to_camera, model_to_camera_array);
     renderer_draw_mesh(
         gpu_mesh_id,
         model_to_camera_array,
@@ -108,13 +102,61 @@ static void draw_scene(
         light_camera_position.y,
         light_camera_position.z,
         wireframe,
-        FACE_BASE_RGB[0],
-        FACE_BASE_RGB[1],
-        FACE_BASE_RGB[2],
-        ACCENT_RGB[0],
-        ACCENT_RGB[1],
-        ACCENT_RGB[2]
+        base_rgb[0],
+        base_rgb[1],
+        base_rgb[2],
+        wire_rgb[0],
+        wire_rgb[1],
+        wire_rgb[2]
     );
+}
+
+// clears the frame and draws one mesh with the given model matrix from the given camera, on the drop stage if one is given
+static void draw_scene(
+    int gpu_mesh_id,
+    int wireframe,
+    const mat4 *model_matrix,
+    point camera_position,
+    point camera_forward,
+    point light_world_position,
+    const drop_stage *stage
+) {
+    // wipe previous frame with solid colour
+    fill_background(BACKGROUND_RGB[0], BACKGROUND_RGB[1], BACKGROUND_RGB[2]);
+
+    mat4 view_matrix = build_look_at_matrix(
+        camera_position,
+        (point){
+            camera_position.x + camera_forward.x,
+            camera_position.y + camera_forward.y,
+            camera_position.z + camera_forward.z,
+            1.0f
+        }
+    );
+    mat4 model_to_camera = mat4_multiply(&view_matrix, model_matrix);
+    point light_camera_position = (point){
+        view_matrix.m[0][0] * light_world_position.x + view_matrix.m[0][1] * light_world_position.y + view_matrix.m[0][2] * light_world_position.z + view_matrix.m[0][3] * light_world_position.w,
+        view_matrix.m[1][0] * light_world_position.x + view_matrix.m[1][1] * light_world_position.y + view_matrix.m[1][2] * light_world_position.z + view_matrix.m[1][3] * light_world_position.w,
+        view_matrix.m[2][0] * light_world_position.x + view_matrix.m[2][1] * light_world_position.y + view_matrix.m[2][2] * light_world_position.z + view_matrix.m[2][3] * light_world_position.w,
+        view_matrix.m[3][0] * light_world_position.x + view_matrix.m[3][1] * light_world_position.y + view_matrix.m[3][2] * light_world_position.z + view_matrix.m[3][3] * light_world_position.w
+    };
+
+    // the floor sits in world space, so the view matrix alone takes it to the camera
+    if (stage) {
+        if (!wireframe) draw_mesh_with(stage->floor_mesh_id, 0, &view_matrix, light_camera_position, FLOOR_RGB, GRID_RGB);
+        draw_mesh_with(stage->floor_mesh_id, 1, &view_matrix, light_camera_position, FLOOR_RGB, GRID_RGB);
+    }
+
+    draw_mesh_with(gpu_mesh_id, wireframe, &model_to_camera, light_camera_position, FACE_BASE_RGB, ACCENT_RGB);
+
+    // the shadow goes last so it blends over the floor and grid, and the model's depth hides what lies behind it
+    if (stage && !wireframe) {
+        mat4 shadow_to_world = mat4_multiply(&stage->shadow_matrix, model_matrix);
+        mat4 shadow_to_camera = mat4_multiply(&view_matrix, &shadow_to_world);
+        float shadow_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
+        mat4_to_array(&shadow_to_camera, shadow_to_camera_array);
+        renderer_draw_shadow(stage->shadow_mesh_id, shadow_to_camera_array, stage->shadow_alpha);
+    }
 }
 
 // returns the greatest common divisor of two non-negative integers
@@ -151,15 +193,20 @@ static void draw_loop_frame(
     point camera_position,
     point light_world_position
 ) {
-    draw_scene(
-        subdivision_level_buffers(subdivisions, level)->gpu_mesh_id,
-        wireframe,
+    mat4 model_matrix = build_transform_matrix(
         (float)fmod(INITIAL_MODEL_ANGLE_X + MODEL_ROTATE_SPEED_X * seconds, TAU),
         (float)fmod(INITIAL_MODEL_ANGLE_Y + MODEL_ROTATE_SPEED_Y * seconds, TAU),
         (float)fmod(INITIAL_MODEL_ANGLE_Z + MODEL_ROTATE_SPEED_Z * seconds, TAU),
+        ORIGIN_POSITION
+    );
+    draw_scene(
+        subdivision_level_buffers(subdivisions, level)->gpu_mesh_id,
+        wireframe,
+        &model_matrix,
         camera_position,
         DEFAULT_CAMERA_FORWARD,
-        light_world_position
+        light_world_position,
+        NULL
     );
 }
 
@@ -372,6 +419,54 @@ static int run_benchmark(
     return 1;
 }
 
+// returns the world angular velocity in rad/s of the spin at the given angles, from the orientations half a sample either side
+static point spin_angular_velocity(float angle_x, float angle_y, float angle_z) {
+    float half_sample = SPIN_SAMPLE_SECONDS * HALF;
+    quaternion before = quaternion_from_euler(
+        angle_x - MODEL_ROTATE_SPEED_X * half_sample,
+        angle_y - MODEL_ROTATE_SPEED_Y * half_sample,
+        angle_z - MODEL_ROTATE_SPEED_Z * half_sample
+    );
+    quaternion after = quaternion_from_euler(
+        angle_x + MODEL_ROTATE_SPEED_X * half_sample,
+        angle_y + MODEL_ROTATE_SPEED_Y * half_sample,
+        angle_z + MODEL_ROTATE_SPEED_Z * half_sample
+    );
+
+    // the left-side difference is the turn in world space, which is how the body integrates its spin
+    quaternion turn = quaternion_multiply(after, quaternion_conjugate(before));
+    if (turn.w < 0.0f) turn = (quaternion){-turn.w, -turn.x, -turn.y, -turn.z};
+    float sine = sqrtf(turn.x * turn.x + turn.y * turn.y + turn.z * turn.z);
+    if (sine <= SPIN_EPSILON) return (point){0.0f, 0.0f, 0.0f, 0.0f};
+    float scale = 2.0f * atan2f(sine, turn.w) / (sine * SPIN_SAMPLE_SECONDS);
+    return (point){turn.x * scale, turn.y * scale, turn.z * scale, 0.0f};
+}
+
+// returns the drop mode camera position, pitched down at a point below the model centre
+static point drop_camera_position(float model_radius) {
+    float distance = DROP_CAMERA_DISTANCE_RADII * model_radius;
+    return (point){
+        0.0f,
+        -DROP_CAMERA_TARGET_RADII * model_radius - sinf(DROP_CAMERA_PITCH) * distance,
+        -cosf(DROP_CAMERA_PITCH) * distance,
+        1.0f
+    };
+}
+
+// reads the drop seconds for a snapshot from the environment, returning -1 when unset and 0 when invalid
+static int read_drop_seconds(double *out_seconds) {
+    const char *text = getenv(DROP_ENV_VAR);
+    if (!text) return -1;
+
+    char *end = NULL;
+    *out_seconds = strtod(text, &end);
+    if (end == text || *end != '\0' || !isfinite(*out_seconds) || *out_seconds < 0.0) {
+        fprintf(stderr, "error: %s must be a number of seconds of at least 0, not '%s'\n", DROP_ENV_VAR, text);
+        return 0;
+    }
+    return 1;
+}
+
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
     // fall back to a default model if none is given
@@ -428,6 +523,54 @@ int main(int argc, char *argv[]) {
         return benchmarked ? 0 : 1;
     }
 
+    double drop_seconds = 0.0;
+    int drop_seconds_given = read_drop_seconds(&drop_seconds);
+
+    // drop mode sets the model on a floor under gravity, lit from high to one side so it casts a shadow
+    float floor_height = -FLOOR_DEPTH_RADII * model_radius;
+    rigid_body body;
+    int body_ready = drop_seconds_given != 0
+        && init_rigid_body(&body, &loaded_mesh, floor_height, model_radius / MODEL_RADIUS_METRES);
+    int floor_mesh_id = body_ready ? upload_floor_mesh(
+        floor_height,
+        FLOOR_HALF_SIZE_RADII * model_radius,
+        FLOOR_GRID_SPACING_RADII * model_radius,
+        FLOOR_GRID_LIFT_RADII * model_radius
+    ) : -1;
+    if (floor_mesh_id < 0) {
+        if (body_ready) free_rigid_body(&body);
+        free_subdivision_cache(&subdivisions);
+        quit_renderer();
+        free_mesh(&loaded_mesh);
+        return 1;
+    }
+
+    point towards_drop_light = normalise_vector(TOWARDS_DROP_LIGHT, WORLD_UP);
+    point drop_light_world_position = (point){
+        towards_drop_light.x * DROP_LIGHT_DISTANCE_RADII * model_radius,
+        towards_drop_light.y * DROP_LIGHT_DISTANCE_RADII * model_radius,
+        towards_drop_light.z * DROP_LIGHT_DISTANCE_RADII * model_radius,
+        1.0f
+    };
+    drop_stage stage = {
+        floor_mesh_id,
+        subdivision_level_buffers(&subdivisions, 0)->gpu_mesh_id,
+        build_planar_shadow_matrix(towards_drop_light, floor_height + SHADOW_LIFT_RADII * model_radius),
+        SHADOW_MAX_ALPHA
+    };
+    point drop_camera_default = drop_camera_position(model_radius);
+    int drop_mode = 0;
+    int was_p_down = 0;
+    point followed_body_position = ORIGIN_POSITION;
+
+    // a snapshot of a drop runs the fixed steps up front, so the frame is the same on every machine
+    if (drop_seconds_given > 0) {
+        drop_mode = 1;
+        drop_rigid_body(&body, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z), spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z));
+        long step_count = lround(drop_seconds * PHYSICS_STEPS_PER_SECOND);
+        for (long i = 0; i < step_count; i++) step_rigid_body(&body);
+    }
+
     // track frame time for frame-rate independent camera movement
     double last_time = glfwGetTime();
 
@@ -444,9 +587,9 @@ int main(int argc, char *argv[]) {
     int was_minus_down = 0;
 
     // camera controls in first-person style
-    point camera_position = default_camera_position;
+    point camera_position = drop_mode ? drop_camera_default : default_camera_position;
     float camera_yaw = 0.0f;
-    float camera_pitch = 0.0f;
+    float camera_pitch = drop_mode ? DROP_CAMERA_PITCH : 0.0f;
     float max_camera_pitch = PI * MAX_CAMERA_PITCH_FACTOR;
     int was_r_down = 0;
 
@@ -481,13 +624,25 @@ int main(int argc, char *argv[]) {
         was_plus_down = is_plus_down;
         was_minus_down = is_minus_down;
 
-        // reset camera on r key press edge
+        // drop the model from its current spin, or return it to spinning, on p key press edge
+        int is_p_down = key_down(GLFW_KEY_P);
         int is_r_down = key_down(GLFW_KEY_R);
-        if (is_r_down && !was_r_down) {
-            camera_position = default_camera_position;
-            camera_yaw = 0.0f;
-            camera_pitch = 0.0f;
+        if (is_p_down && !was_p_down) {
+            drop_mode = !drop_mode;
+            if (drop_mode) {
+                drop_rigid_body(&body, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z), spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z));
+            }
         }
+
+        // reset camera to the current mode's view on r key press edge, or when the mode changes
+        if ((is_r_down && !was_r_down) || (is_p_down && !was_p_down)) {
+            camera_position = drop_mode ? drop_camera_default : default_camera_position;
+            camera_yaw = 0.0f;
+            camera_pitch = drop_mode ? DROP_CAMERA_PITCH : 0.0f;
+            // the default drop view frames the origin, so the body's offset from it is still to follow
+            followed_body_position = ORIGIN_POSITION;
+        }
+        was_p_down = is_p_down;
         was_r_down = is_r_down;
 
         // rotate camera while left mouse button is held and dragged
@@ -547,28 +702,40 @@ int main(int argc, char *argv[]) {
             camera_position.z += camera_forward.z * scroll * CAMERA_ZOOM_SPEED;
         }
 
-        // keep the camera outside the model volume
-        float camera_distance = vector_length(camera_position);
-        if (camera_distance < minimum_camera_distance) {
-            point from_origin = normalise_vector(
-                camera_position,
-                CAMERA_CLAMP_FALLBACK
-            );
-            camera_position.x = from_origin.x * minimum_camera_distance;
-            camera_position.y = from_origin.y * minimum_camera_distance;
-            camera_position.z = from_origin.z * minimum_camera_distance;
+        // the drop camera slides with the body across the floor, so a spinning drop stays in frame
+        if (drop_mode) {
+            camera_position.x += body.position.x - followed_body_position.x;
+            camera_position.z += body.position.z - followed_body_position.z;
+            followed_body_position = body.position;
+        }
+
+        // keep the camera outside the model volume, which moves with the body in drop mode
+        point model_centre = drop_mode ? body.position : ORIGIN_POSITION;
+        point from_model = subtract(camera_position, model_centre);
+        if (vector_length(from_model) < minimum_camera_distance) {
+            from_model = normalise_vector(from_model, CAMERA_CLAMP_FALLBACK);
+            camera_position.x = model_centre.x + from_model.x * minimum_camera_distance;
+            camera_position.y = model_centre.y + from_model.y * minimum_camera_distance;
+            camera_position.z = model_centre.z + from_model.z * minimum_camera_distance;
         }
         camera_position.w = 1.0f;
+
+        mat4 model_matrix = drop_mode
+            ? rigid_body_model_matrix(&body)
+            : build_transform_matrix(model_angle_x, model_angle_y, model_angle_z, ORIGIN_POSITION);
+
+        // the shadow fades as the body rises, so its height reads from the floor
+        float height_above_floor = fmaxf(0.0f, body.position.y - floor_height);
+        stage.shadow_alpha = SHADOW_MAX_ALPHA / (1.0f + height_above_floor / (SHADOW_FADE_RADII * model_radius));
 
         draw_scene(
             subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,
             wireframe_view,
-            model_angle_x,
-            model_angle_y,
-            model_angle_z,
+            &model_matrix,
             camera_position,
             camera_forward,
-            fixed_world_light_position
+            drop_mode ? drop_light_world_position : fixed_world_light_position,
+            drop_mode ? &stage : NULL
         );
 
         if (autoshot_ppm_path && !autoshot_done) {
@@ -587,6 +754,12 @@ int main(int argc, char *argv[]) {
             break;
         }
 
+        // the body falls in fixed steps while the spin pauses, so returning to spin resumes the same pose
+        if (drop_mode) {
+            advance_rigid_body(&body, dt);
+            continue;
+        }
+
         // rotate the model so the form stays readable as 3d
         model_angle_x += MODEL_ROTATE_SPEED_X * dt;
         model_angle_y += MODEL_ROTATE_SPEED_Y * dt;
@@ -598,6 +771,7 @@ int main(int argc, char *argv[]) {
     }
 
     // prevent memory leaks
+    free_rigid_body(&body);
     free_subdivision_cache(&subdivisions);
 
     quit_renderer();

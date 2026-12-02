@@ -21,6 +21,7 @@ make
 ```bash
 ./graphix <model>          # loads models/<model>.obj
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
+make shot MODEL=<model> DROP=<seconds>  # renders the model that long after a drop to var/shots/<model>-<seconds>s.png
 make demo MODEL=<model>    # renders one loop in a macos window frame to var/demo/<model>.webp
 make bench MODEL=<model>   # times builds and frames per subdivision level to var/bench/<model>.txt
 ```
@@ -35,6 +36,7 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | <kbd>Left click</kbd> + drag | Pan camera |
 | Scroll | Zoom in/out |
 | <kbd>R</kbd> | Reset camera to default position |
+| <kbd>P</kbd> | Drop the model onto a floor, or return it to spinning |
 | <kbd>+</kbd> | Increase subdivision level |
 | <kbd>-</kbd> | Decrease subdivision level |
 

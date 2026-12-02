@@ -40,6 +40,7 @@ void renderer_draw_mesh(
     int wire_g,
     int wire_b
 );
+void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha);
 
 // frame functions
 void fill_background(int r, int g, int b);
