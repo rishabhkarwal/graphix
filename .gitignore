@@ -2,6 +2,7 @@
 *.out
 *.o
 graphix
+graphix.metallib
 
 # models
 models/*.obj

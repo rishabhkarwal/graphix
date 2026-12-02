@@ -9,6 +9,9 @@ SOURCES = src/main.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision
 OBJC_SOURCES = src/renderer.m
 OBJECTS = $(SOURCES:.c=.o) $(OBJC_SOURCES:.m=.o)
 OUTPUT = graphix
+SHADER_SOURCES = src/shaders.metal
+# the renderer loads this from the working directory, as it loads models
+SHADER_LIBRARY = graphix.metallib
 
 MODEL ?= cube
 DROP ?=
@@ -16,7 +19,7 @@ SHOT_DIR ?= var/shots
 DEMO_DIR ?= var/demo
 BENCH_DIR ?= var/bench
 
-all: $(OUTPUT)
+all: $(OUTPUT) $(SHADER_LIBRARY)
 
 $(OUTPUT): $(OBJECTS)
 	$(CC) $(OBJECTS) $(LDFLAGS) -o $@
@@ -27,22 +30,25 @@ $(OUTPUT): $(OBJECTS)
 %.o: %.m
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 
-run: $(OUTPUT)
+$(SHADER_LIBRARY): $(SHADER_SOURCES)
+	xcrun -sdk macosx metal -Wall -Werror -O2 $(SHADER_SOURCES) -o $@
+
+run: $(OUTPUT) $(SHADER_LIBRARY)
 	./$(OUTPUT) $(MODEL)
 
 # renders one frame of MODEL to SHOT_DIR/MODEL.png and exits, or DROP seconds after a drop to SHOT_DIR/MODEL-DROPs.png
-shot: $(OUTPUT)
+shot: $(OUTPUT) $(SHADER_LIBRARY)
 	./scripts/shot.sh $(MODEL) $(SHOT_DIR) $(DROP)
 
 # renders one loop of MODEL with a subdivision sweep in a macos window frame to DEMO_DIR/MODEL.webp, or DROP seconds of a drop to DEMO_DIR/MODEL-drop.webp
-demo: $(OUTPUT)
+demo: $(OUTPUT) $(SHADER_LIBRARY)
 	./scripts/demo.sh $(MODEL) $(DEMO_DIR) $(DROP)
 
 # times subdivision builds and per-level frame times for MODEL, written to BENCH_DIR/MODEL.txt
-bench: $(OUTPUT)
+bench: $(OUTPUT) $(SHADER_LIBRARY)
 	./scripts/bench.sh $(MODEL) $(BENCH_DIR)
 
 clean:
-	rm -f $(OBJECTS) $(OUTPUT)
+	rm -f $(OBJECTS) $(OUTPUT) $(SHADER_LIBRARY)
 
 .PHONY: all run shot demo bench clean

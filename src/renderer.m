@@ -31,8 +31,9 @@
 #define BGRA_RED 2
 #define BGRA_GREEN 1
 #define BGRA_BLUE 0
+#define SHADER_LIBRARY_PATH "graphix.metallib"
 
-// buffer slots shared by the shaders below
+// buffer slots shared with src/shaders.metal
 #define VERTEX_POSITIONS_SLOT 0
 #define DRAW_UNIFORMS_SLOT 1
 #define FACE_NORMALS_SLOT 0
@@ -44,7 +45,7 @@ static const float RENDER_AMBIENT_LIGHT = 0.15f;
 static const float RENDER_DIFFUSE_LIGHT_SCALE = 0.85f;
 static const float SHADOW_RGB[RGB_COMPONENT_COUNT] = {0.0f, 0.0f, 0.0f};
 
-// per-draw values, laid out to match draw_uniforms in the shader source
+// per-draw values, laid out to match draw_uniforms in src/shaders.metal
 typedef struct {
     float model_to_camera[16];
     float viewport_half[2];
@@ -58,63 +59,6 @@ typedef struct {
     int use_lighting;
     float padding[2];
 } draw_uniforms;
-
-static NSString *const shader_source = @
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "struct draw_uniforms {\n"
-    "  float4x4 model_to_camera;\n"
-    "  float2 viewport_half;\n"
-    "  float2 depth_range;\n"
-    "  float2 pan;\n"
-    "  float2 lighting_mix;\n"
-    "  float4 light_camera;\n"
-    "  float4 base_colour;\n"
-    "  float4 flat_colour;\n"
-    "  float projection_scale;\n"
-    "  int use_lighting;\n"
-    "};\n"
-    "struct raster_vertex {\n"
-    "  float4 position [[position]];\n"
-    "  float3 camera_pos;\n"
-    "};\n"
-    "vertex raster_vertex vertex_main(uint vertex_id [[vertex_id]],\n"
-    "    const device packed_float3 *positions [[buffer(0)]],\n"
-    "    constant draw_uniforms &u [[buffer(1)]]) {\n"
-    "  float4 camera_pos = u.model_to_camera * float4(float3(positions[vertex_id]), 1.0);\n"
-    "  float near_depth = u.depth_range.x;\n"
-    "  float far_depth = u.depth_range.y;\n"
-    "  float camera_z = camera_pos.z;\n"
-    "  float clip_w = camera_z;\n"
-    "  const float clip_w_epsilon = 0.0001;\n"
-    "  if (abs(clip_w) < clip_w_epsilon) {\n"
-    "    clip_w = (clip_w < 0.0) ? -clip_w_epsilon : clip_w_epsilon;\n"
-    "  }\n"
-    "  float clip_x = (camera_pos.x * u.projection_scale + u.pan.x * camera_z) / u.viewport_half.x;\n"
-    "  float clip_y = (camera_pos.y * u.projection_scale + u.pan.y * camera_z) / u.viewport_half.y;\n"
-    "  // metal clips depth to 0..1 rather than -1..1, so the range maps near to 0 and far to w; it stays affine in 1/z after the divide\n"
-    "  float clip_z = far_depth * (camera_z - near_depth) / (far_depth - near_depth);\n"
-    "  raster_vertex out;\n"
-    "  out.position = float4(clip_x, clip_y, clip_z, clip_w);\n"
-    "  out.camera_pos = camera_pos.xyz;\n"
-    "  return out;\n"
-    "}\n"
-    "fragment float4 fragment_shaded(raster_vertex in [[stage_in]],\n"
-    "    uint primitive_id [[primitive_id]],\n"
-    "    const device packed_float3 *face_normals [[buffer(0)]],\n"
-    "    constant draw_uniforms &u [[buffer(1)]]) {\n"
-    "  // triangles share vertices, so the flat normal comes per triangle from a buffer rather than per vertex\n"
-    "  float3x3 rotation = float3x3(u.model_to_camera[0].xyz, u.model_to_camera[1].xyz, u.model_to_camera[2].xyz);\n"
-    "  float3 normal_camera = normalize(rotation * float3(face_normals[primitive_id]));\n"
-    "  float3 to_light_camera = normalize(u.light_camera.xyz - in.camera_pos);\n"
-    "  float diffuse = max(dot(normal_camera, to_light_camera), 0.0);\n"
-    "  float intensity = min(1.0, u.lighting_mix.x + u.lighting_mix.y * diffuse);\n"
-    "  return float4(u.base_colour.rgb * intensity, 1.0);\n"
-    "}\n"
-    "fragment float4 fragment_flat(raster_vertex in [[stage_in]],\n"
-    "    constant draw_uniforms &u [[buffer(1)]]) {\n"
-    "  return u.flat_colour;\n"
-    "}\n";
 
 // one uploaded mesh: shared positions with triangle and line index lists
 @interface gpu_mesh : NSObject {
@@ -178,12 +122,12 @@ static id<MTLRenderPipelineState> create_pipeline(id<MTLLibrary> library, NSStri
     return pipeline;
 }
 
-// builds the shader library, pipelines and depth states
+// loads the shader library that make builds, then creates the pipelines and depth states
 static int create_render_state(void) {
     NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:shader_source options:nil error:&error];
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@SHADER_LIBRARY_PATH] error:&error];
     if (!library) {
-        fprintf(stderr, "error: shader compile failed: %s\n", error.localizedDescription.UTF8String);
+        fprintf(stderr, "error: could not load %s: %s\n", SHADER_LIBRARY_PATH, error.localizedDescription.UTF8String);
         return 0;
     }
 
