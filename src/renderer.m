@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#include <simd/simd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,10 @@
 #define TRACE_MATERIAL_FLOOR 4
 #define TRACE_LIGHT_HALF_ANGLE_RADIANS 0.05f
 #define TRACE_INSTANCE_MASK 0xFF
+// each traced triangle carries its face normal, then one smoothed normal per corner
+#define TRACE_NORMALS_PER_TRIANGLE 4
+// neighbours more than 60 degrees from a face keep a hard edge, so a cube stays sharp
+#define TRACE_CREASE_COSINE 0.5f
 #define SRGB_LINEAR_LIMIT 0.04045f
 #define SRGB_LINEAR_SLOPE 12.92f
 #define SRGB_OFFSET 0.055f
@@ -85,7 +90,7 @@ typedef struct {
     float grid[4];
     uint32_t material;
     uint32_t padding;
-    uint64_t face_normals;
+    uint64_t normals;
 } trace_instance;
 
 // per-frame values, laid out to match trace_frame in src/shaders.metal
@@ -117,6 +122,7 @@ typedef struct {
     id<MTLBuffer> face_normals;
     id<MTLBuffer> line_indices;
     id<MTLAccelerationStructure> acceleration;
+    id<MTLBuffer> trace_normals;
     NSUInteger triangle_index_count;
     NSUInteger line_index_count;
 }
@@ -838,9 +844,81 @@ static id<MTLAccelerationStructure> build_acceleration_structure(MTLAcceleration
     return structure;
 }
 
-// returns the mesh's ray tracing structure, building it the first time the mesh is traced
+// returns four normals per triangle for tracing: the face normal, then each corner's, averaged by area over the faces round that corner within the crease angle
+static id<MTLBuffer> build_trace_normals(gpu_mesh *mesh) {
+    NSUInteger point_count = mesh->positions.length / (RGB_COMPONENT_COUNT * sizeof(float));
+    NSUInteger corner_count = mesh->triangle_index_count;
+    NSUInteger triangle_count = corner_count / TRIANGLE_VERTEX_COUNT;
+    const float *positions = mesh->positions.contents;
+    const uint32_t *corners = mesh->triangle_indices.contents;
+
+    id<MTLBuffer> normals = [device newBufferWithLength:triangle_count * TRACE_NORMALS_PER_TRIANGLE * RGB_COMPONENT_COUNT * sizeof(float) options:MTLResourceStorageModeShared];
+    simd_float3 *weighted = malloc(triangle_count * sizeof(simd_float3));
+    uint32_t *first_face = calloc(point_count + 1, sizeof(uint32_t));
+    uint32_t *next_slot = malloc(point_count * sizeof(uint32_t));
+    uint32_t *faces_round = malloc(corner_count * sizeof(uint32_t));
+    if (!normals || !weighted || !first_face || !next_slot || !faces_round) {
+        fprintf(stderr, "error: could not allocate tracing normals for %lu triangles\n", (unsigned long)triangle_count);
+        free(weighted);
+        free(first_face);
+        free(next_slot);
+        free(faces_round);
+        return nil;
+    }
+
+    // the cross product's length is twice the face's area, which weights bigger faces more
+    for (NSUInteger t = 0; t < triangle_count; t++) {
+        const float *a = &positions[corners[t * TRIANGLE_VERTEX_COUNT + 0] * RGB_COMPONENT_COUNT];
+        const float *b = &positions[corners[t * TRIANGLE_VERTEX_COUNT + 1] * RGB_COMPONENT_COUNT];
+        const float *c = &positions[corners[t * TRIANGLE_VERTEX_COUNT + 2] * RGB_COMPONENT_COUNT];
+        simd_float3 ab = simd_make_float3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+        simd_float3 ac = simd_make_float3(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+        weighted[t] = simd_cross(ab, ac);
+    }
+
+    // faces round each point, packed one point after another
+    for (NSUInteger i = 0; i < corner_count; i++) first_face[corners[i] + 1]++;
+    for (NSUInteger p = 0; p < point_count; p++) {
+        first_face[p + 1] += first_face[p];
+        next_slot[p] = first_face[p];
+    }
+    for (NSUInteger i = 0; i < corner_count; i++) faces_round[next_slot[corners[i]]++] = (uint32_t)(i / TRIANGLE_VERTEX_COUNT);
+
+    float *out = normals.contents;
+    for (NSUInteger t = 0; t < triangle_count; t++) {
+        float face_length = simd_length(weighted[t]);
+        simd_float3 face = face_length > NORMAL_EPSILON ? weighted[t] / face_length : simd_make_float3(0.0f, 0.0f, NORMAL_FALLBACK_Z);
+        simd_float3 written[TRACE_NORMALS_PER_TRIANGLE] = {face};
+        for (int k = 0; k < TRIANGLE_VERTEX_COUNT; k++) {
+            uint32_t p = corners[t * TRIANGLE_VERTEX_COUNT + (NSUInteger)k];
+            simd_float3 sum = simd_make_float3(0.0f, 0.0f, 0.0f);
+            for (uint32_t j = first_face[p]; j < first_face[p + 1]; j++) {
+                simd_float3 other = weighted[faces_round[j]];
+                if (simd_dot(face, other) >= TRACE_CREASE_COSINE * simd_length(other)) sum += other;
+            }
+            float sum_length = simd_length(sum);
+            written[k + 1] = sum_length > NORMAL_EPSILON ? sum / sum_length : face;
+        }
+        for (int k = 0; k < TRACE_NORMALS_PER_TRIANGLE; k++) {
+            float *slot = &out[(t * TRACE_NORMALS_PER_TRIANGLE + (NSUInteger)k) * RGB_COMPONENT_COUNT];
+            slot[0] = written[k].x;
+            slot[1] = written[k].y;
+            slot[2] = written[k].z;
+        }
+    }
+
+    free(weighted);
+    free(first_face);
+    free(next_slot);
+    free(faces_round);
+    return normals;
+}
+
+// returns the mesh's ray tracing structure, building it and its tracing normals the first time the mesh is traced
 static id<MTLAccelerationStructure> mesh_acceleration(gpu_mesh *mesh) {
     if (mesh->acceleration) return mesh->acceleration;
+    mesh->trace_normals = build_trace_normals(mesh);
+    if (!mesh->trace_normals) return nil;
     MTLAccelerationStructureTriangleGeometryDescriptor *geometry = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
     geometry.vertexBuffer = mesh->positions;
     geometry.vertexStride = RGB_COMPONENT_COUNT * sizeof(float);
@@ -882,9 +960,9 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
             gpu_mesh *mesh = mesh_for_id(scene.mesh_ids[i]);
             id<MTLAccelerationStructure> structure = mesh ? mesh_acceleration(mesh) : nil;
             if (!structure) return -1;
-            scene.instances[i].face_normals = mesh->face_normals.gpuAddress;
+            scene.instances[i].normals = mesh->trace_normals.gpuAddress;
             [structures addObject:structure];
-            [normal_buffers addObject:mesh->face_normals];
+            [normal_buffers addObject:mesh->trace_normals];
         }
 
         if (memcmp(&scene, &trace_previous, sizeof(scene)) != 0) trace_sample_index = 0;

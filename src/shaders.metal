@@ -81,6 +81,7 @@ using namespace metal::raytracing;
 #define MATERIAL_FLOOR 4
 
 constant int MAX_BOUNCES = 8;
+constant uint NORMALS_PER_TRIANGLE = 4;
 constant int ROULETTE_FROM_BOUNCE = 3;
 constant int MAX_SHADOW_CROSSINGS = 8;
 constant float MIN_SURVIVAL = 0.05;
@@ -107,7 +108,8 @@ struct trace_instance {
     float4 grid;
     uint material;
     uint padding;
-    const device packed_float3 *face_normals;
+    // per triangle: the face normal, then the smoothed normal at each corner
+    const device packed_float3 *normals;
 };
 
 // per-frame values, laid out to match trace_frame in src/renderer.m
@@ -181,6 +183,15 @@ static float3 sky_radiance(float3 direction, float3 up) {
     return mix(SKY_HORIZON, SKY_ZENITH, smoothstep(0.0, 0.6, height));
 }
 
+// turns an object-space normal into camera space
+static float3 normal_to_camera(constant trace_instance &instance, float3 normal) {
+    return normalize(
+        instance.normal_columns[0].xyz * normal.x
+        + instance.normal_columns[1].xyz * normal.y
+        + instance.normal_columns[2].xyz * normal.z
+    );
+}
+
 // returns how much light from origin reaches the light along direction, with glass passing a tinted share
 static float3 light_transmittance(float3 origin, float3 direction, float distance, instance_acceleration_structure scene, constant trace_instance *instances) {
     intersector<triangle_data, instancing> shadow;
@@ -232,15 +243,18 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
         }
 
         constant trace_instance &instance = instances[hit.instance_id];
-        float3 object_normal = float3(instance.face_normals[hit.primitive_id]);
-        float3 normal = normalize(
-            instance.normal_columns[0].xyz * object_normal.x
-            + instance.normal_columns[1].xyz * object_normal.y
-            + instance.normal_columns[2].xyz * object_normal.z
-        );
+        const device packed_float3 *normals = instance.normals + hit.primitive_id * NORMALS_PER_TRIANGLE;
+        float2 weights = hit.triangle_barycentric_coord;
+        float3 face = normal_to_camera(instance, float3(normals[0]));
+        float3 smooth = normal_to_camera(instance,
+            float3(normals[1]) * (1.0 - weights.x - weights.y) + float3(normals[2]) * weights.x + float3(normals[3]) * weights.y);
         float3 position = origin + direction * hit.distance;
-        bool entering = dot(direction, normal) < 0.0;
-        float3 facing = entering ? normal : -normal;
+        // the true face decides which side the ray is on, so a smoothed normal cannot let light leak through
+        bool entering = dot(direction, face) < 0.0;
+        float3 outside = entering ? face : -face;
+        float3 facing = entering ? smooth : -smooth;
+        // near a silhouette the smoothed normal can tilt away from the ray, so the true face takes over there
+        if (dot(facing, -direction) <= 0.0) facing = outside;
         float3 albedo = instance.albedo.rgb;
 
         if (instance.material == MATERIAL_GLASS) {
@@ -248,19 +262,18 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
             float cos_in = min(1.0, dot(-direction, facing));
             float3 refracted = refract(direction, facing, eta);
             float reflectance = length_squared(refracted) == 0.0 ? 1.0 : fresnel_schlick(cos_in, PLASTIC_REFLECTANCE);
-            if (random_unit(seed) < reflectance) {
-                direction = reflect(direction, facing);
-            } else {
-                direction = normalize(refracted);
-                if (entering) throughput *= albedo;
-            }
+            bool reflected = random_unit(seed) < reflectance;
+            direction = reflected ? reflect(direction, facing) : normalize(refracted);
+            // a smoothed normal can send the ray to the wrong side of the true face, which no real surface does
+            if ((dot(direction, outside) > 0.0) != reflected) break;
+            if (!reflected && entering) throughput *= albedo;
             origin = position;
             continue;
         }
 
         if (instance.material == MATERIAL_METAL) {
             direction = normalize(reflect(direction, facing) + sample_ball(seed) * METAL_ROUGHNESS);
-            if (dot(direction, facing) <= 0.0) break;
+            if (dot(direction, outside) <= 0.0) break;
             throughput *= albedo;
             origin = position;
             sun_visible = true;
@@ -271,7 +284,7 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
             float reflectance = fresnel_schlick(max(0.0, dot(-direction, facing)), PLASTIC_REFLECTANCE);
             if (random_unit(seed) < reflectance) {
                 direction = normalize(reflect(direction, facing) + sample_ball(seed) * PLASTIC_ROUGHNESS);
-                if (dot(direction, facing) <= 0.0) break;
+                if (dot(direction, outside) <= 0.0) break;
                 origin = position;
                 sun_visible = true;
                 continue;
@@ -292,12 +305,13 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
         float3 to_light = normalize(light - position);
         float3 sun_direction = sample_cone(to_light, cos_light, seed);
         float cos_sun = dot(sun_direction, facing);
-        if (cos_sun > 0.0) {
+        if (cos_sun > 0.0 && dot(sun_direction, outside) > 0.0) {
             float3 visible = light_transmittance(position, sun_direction, length(light - position), scene, instances);
             radiance += throughput * albedo * visible * (SUN_IRRADIANCE * cos_sun / PI_F);
         }
         throughput *= albedo;
         direction = sample_cosine(facing, seed);
+        if (dot(direction, outside) <= 0.0) break;
         origin = position;
         sun_visible = false;
 
