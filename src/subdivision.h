@@ -3,7 +3,7 @@
 
 #include "mesh_build.h"
 
-#define MAX_SUBDIVISION_LEVEL 7
+#define MAX_SUBDIVISION_LEVEL 8
 
 // every level built so far, level 0 being the loaded mesh
 typedef struct {
