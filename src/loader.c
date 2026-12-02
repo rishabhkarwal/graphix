@@ -15,7 +15,7 @@ mesh load_obj(const char *filename) {
     FILE *f = fopen(filename, "r");
     
     if (!f) {
-        printf("Error: could not find or open '%s'\n", filename);
+        fprintf(stderr, "error: could not find or open '%s'\n", filename);
         return m;
     }
     
@@ -151,7 +151,7 @@ mesh load_obj(const char *filename) {
         free(triangle_offsets);
     }
     
-    printf("Loaded '%s' successfully: %d vertices, %d faces, %d triangles\n", filename, point_count, face_count, triangle_count);
+    printf("loaded '%s' successfully: %d vertices, %d faces, %d triangles\n", filename, point_count, face_count, triangle_count);
         
     return m;
 }

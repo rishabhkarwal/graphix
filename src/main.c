@@ -82,7 +82,7 @@ int main(int argc, char *argv[]) {
         free_subdivision_cache(&subdivisions);
         quit_renderer();
         free_mesh(&loaded_mesh);
-        printf("Error: failed to build base GPU mesh\n");
+        fprintf(stderr, "error: failed to build base gpu mesh\n");
         return 1;
     }
 
@@ -267,9 +267,9 @@ int main(int argc, char *argv[]) {
 
         if (autoshot_ppm_path && !autoshot_done) {
             if (renderer_capture_framebuffer_ppm(autoshot_ppm_path)) {
-                printf("Saved framebuffer snapshot to %s\n", autoshot_ppm_path);
+                printf("saved framebuffer snapshot to %s\n", autoshot_ppm_path);
             } else {
-                printf("Error: failed to save framebuffer snapshot to %s\n", autoshot_ppm_path);
+                fprintf(stderr, "error: failed to save framebuffer snapshot to %s\n", autoshot_ppm_path);
             }
             autoshot_done = 1;
         }

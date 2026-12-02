@@ -126,7 +126,7 @@ static GLuint compile_shader(GLenum type, const char *source) {
         char log[SHADER_LOG_BUFFER_SIZE];
         GLsizei log_length = 0;
         glGetShaderInfoLog(shader, sizeof(log), &log_length, log);
-        fprintf(stderr, "Shader compile error: %.*s\n", (int)log_length, log);
+        fprintf(stderr, "error: shader compile failed: %.*s\n", (int)log_length, log);
         glDeleteShader(shader);
         return 0;
     }
@@ -164,7 +164,7 @@ static GLuint create_shader_program(void) {
         char log[SHADER_LOG_BUFFER_SIZE];
         GLsizei log_length = 0;
         glGetProgramInfoLog(program, sizeof(log), &log_length, log);
-        fprintf(stderr, "Program link error: %.*s\n", (int)log_length, log);
+        fprintf(stderr, "error: program link failed: %.*s\n", (int)log_length, log);
         glDeleteProgram(program);
         program = 0;
     }
