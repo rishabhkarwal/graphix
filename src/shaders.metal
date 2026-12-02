@@ -13,6 +13,7 @@ struct draw_uniforms {
     float4 flat_colour;
     float projection_scale;
     int use_lighting;
+    float2 fade_range;
 };
 
 struct raster_vertex {
@@ -45,6 +46,12 @@ vertex raster_vertex vertex_main(
     return out;
 }
 
+// returns how far a camera-space point has faded into the background, from 0 at the range's start to 1 at its end, or 0 with no range
+static float distance_fade(float3 camera_pos, float2 fade_range) {
+    if (fade_range.y <= 0.0) return 0.0;
+    return smoothstep(fade_range.x, fade_range.y, length(camera_pos));
+}
+
 // lights one flat-shaded triangle with ambient plus diffuse from the point light
 fragment float4 fragment_shaded(
     raster_vertex in [[stage_in]],
@@ -58,7 +65,8 @@ fragment float4 fragment_shaded(
     float3 to_light_camera = normalize(u.light_camera.xyz - in.camera_pos);
     float diffuse = max(dot(normal_camera, to_light_camera), 0.0);
     float intensity = min(1.0, u.lighting_mix.x + u.lighting_mix.y * diffuse);
-    return float4(u.base_colour.rgb * intensity, 1.0);
+    // the raster background is black, so fading is darkening
+    return float4(u.base_colour.rgb * intensity * (1.0 - distance_fade(in.camera_pos, u.fade_range)), 1.0);
 }
 
 // returns one flat colour, for lines and the planar shadow
@@ -66,7 +74,7 @@ fragment float4 fragment_flat(
     raster_vertex in [[stage_in]],
     constant draw_uniforms &u [[buffer(1)]]
 ) {
-    return u.flat_colour;
+    return float4(u.flat_colour.rgb * (1.0 - distance_fade(in.camera_pos, u.fade_range)), u.flat_colour.a);
 }
 
 // the path tracer runs one compute thread per pixel, adding to a running sum while the scene holds still
@@ -108,6 +116,7 @@ struct trace_instance {
     float4 camera_to_object_rows[3];
     float4 albedo;
     float4 grid;
+    float4 fade;
     uint material;
     uint padding;
     // per triangle: the face normal, then the smoothed normal at each corner
@@ -246,6 +255,9 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     // diffuse hits sample the sun directly through any glass, so after one only a mirror bounce may find it again
     bool sun_visible = true;
     bool after_diffuse = false;
+    // a floor seen far off fades into the horizon haze, so its edge never shows
+    float floor_fade = 0.0;
+    float3 horizon = float3(0.0);
 
     for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
         auto hit = closest.intersect(ray(origin, direction, bounce == 0 ? 0.0 : RAY_OFFSET, FAR_DISTANCE), scene);
@@ -280,6 +292,13 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
             );
             float2 cell = fract(object_position.xz / instance.grid.w + 0.5) - 0.5;
             if (any(abs(cell) < GRID_HALF_WIDTH)) albedo = instance.grid.rgb;
+        }
+
+        if (bounce == 0 && instance.fade.y > 0.0) {
+            floor_fade = smoothstep(instance.fade.x, instance.fade.y, hit.distance);
+            horizon = sky_radiance(direction, up);
+            // past the fade the pixel is all haze, so the path stops there and the denoiser sees sky
+            if (floor_fade >= 1.0) return horizon;
         }
 
         if (bounce == 0) {
@@ -355,7 +374,7 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     }
 
     // rare paths that find the sun through glass are clamped, so one sample cannot leave a bright speck
-    return min(radiance, float3(SAMPLE_CLAMP));
+    return mix(min(radiance, float3(SAMPLE_CLAMP)), horizon, floor_fade);
 }
 
 // adds the frame's samples for one pixel to its running sum

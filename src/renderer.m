@@ -99,7 +99,7 @@ typedef struct {
     float flat_colour[4];
     float projection_scale;
     int use_lighting;
-    float padding[2];
+    float fade_range[2];
 } draw_uniforms;
 
 // one traced instance, laid out to match trace_instance in src/shaders.metal
@@ -108,6 +108,7 @@ typedef struct {
     float camera_to_object_rows[3][4];
     float albedo[4];
     float grid[4];
+    float fade[4];
     uint32_t material;
     uint32_t padding;
     uint64_t normals;
@@ -808,7 +809,9 @@ void renderer_draw_mesh(
     int base_b,
     int wire_r,
     int wire_g,
-    int wire_b
+    int wire_b,
+    float fade_start,
+    float fade_end
 ) {
     @autoreleasepool {
         gpu_mesh *mesh = mesh_for_id(mesh_id);
@@ -826,6 +829,8 @@ void renderer_draw_mesh(
         uniforms.flat_colour[2] = wire_b / COLOUR_MAX_COMPONENT;
         uniforms.flat_colour[3] = OPAQUE_ALPHA;
         uniforms.use_lighting = !wireframe;
+        uniforms.fade_range[0] = fade_start;
+        uniforms.fade_range[1] = fade_end;
 
         [frame_encoder setDepthStencilState:depth_write_state];
         [frame_encoder setVertexBuffer:mesh->positions offset:0 atIndex:VERTEX_POSITIONS_SLOT];
@@ -992,7 +997,7 @@ void renderer_trace_mesh(int mesh_id, const float *model_to_camera, int material
 }
 
 // adds a floor mesh, with grid lines every grid_spacing along world x and z, to the scene traced this frame
-void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b) {
+void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b, float fade_start, float fade_end) {
     trace_instance *instance = add_trace_instance(mesh_id, world_to_camera, r, g, b);
     if (!instance) return;
     instance->material = TRACE_MATERIAL_FLOOR;
@@ -1000,6 +1005,8 @@ void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_
     instance->grid[1] = srgb_to_linear(grid_g);
     instance->grid[2] = srgb_to_linear(grid_b);
     instance->grid[3] = grid_spacing;
+    instance->fade[0] = fade_start;
+    instance->fade[1] = fade_end;
 }
 
 // builds a ray tracing structure on the gpu and waits for it, or returns nil with a message

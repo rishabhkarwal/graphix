@@ -44,7 +44,9 @@ void renderer_draw_mesh(
     int base_b,
     int wire_r,
     int wire_g,
-    int wire_b
+    int wire_b,
+    float fade_start,
+    float fade_end
 );
 void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha);
 
@@ -56,7 +58,7 @@ void renderer_draw_shadow(int mesh_id, const float *model_to_camera, float alpha
 #define RENDERER_MATERIAL_COUNT 4
 
 void renderer_trace_mesh(int mesh_id, const float *model_to_camera, int material, int r, int g, int b);
-void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b);
+void renderer_trace_floor(int mesh_id, const float *world_to_camera, float grid_spacing, int r, int g, int b, int grid_r, int grid_g, int grid_b, float fade_start, float fade_end);
 int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z);
 
 // frame functions

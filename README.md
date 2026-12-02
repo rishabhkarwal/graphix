@@ -46,7 +46,7 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | Right click + drag in drop mode | Carry the body across the view; let go mid-drag to throw it |
 | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the model across the view |
 | <kbd>R</kbd> | Reset camera to default position, and set the model spinning at the centre again |
-| <kbd>P</kbd> | Drop the model onto a floor, or return it to spinning |
+| <kbd>P</kbd> | Drop the model onto an endless floor, or return it to spinning |
 | <kbd>+</kbd> | Increase subdivision level |
 | <kbd>-</kbd> | Decrease subdivision level |
 

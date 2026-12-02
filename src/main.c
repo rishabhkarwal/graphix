@@ -64,7 +64,10 @@
 // drop mode lengths are in model radii, so every model gets the same framing; the radius stands for 0.5 m
 #define MODEL_RADIUS_METRES 0.5f
 #define FLOOR_DEPTH_RADII 2.5f
-#define FLOOR_HALF_SIZE_RADII 10.0f
+#define FLOOR_HALF_SIZE_RADII 50.0f
+#define FLOOR_FADE_START_RADII 15.0f
+#define FLOOR_FADE_END_RADII 45.0f
+#define NO_FADE 0.0f
 #define FLOOR_GRID_SPACING_RADII 1.0f
 #define FLOOR_GRID_LIFT_RADII 0.004f
 #define SHADOW_LIFT_RADII 0.008f
@@ -139,6 +142,8 @@ typedef struct {
     mat4 shadow_matrix;
     float shadow_alpha;
     float grid_spacing;
+    float fade_start;
+    float fade_end;
 } drop_stage;
 
 // draws frame number frame of a recording described by context
@@ -171,7 +176,7 @@ typedef struct {
 } drop_recording;
 
 // draws one mesh with the given model and camera matrices in shaded or wireframe mode
-static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_camera, point light_camera_position, const int base_rgb[3], const int wire_rgb[3]) {
+static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_camera, point light_camera_position, const int base_rgb[3], const int wire_rgb[3], float fade_start, float fade_end) {
     float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
     mat4_to_array(model_to_camera, model_to_camera_array);
     renderer_draw_mesh(
@@ -188,7 +193,9 @@ static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_
         base_rgb[2],
         wire_rgb[0],
         wire_rgb[1],
-        wire_rgb[2]
+        wire_rgb[2],
+        fade_start,
+        fade_end
     );
 }
 
@@ -217,6 +224,18 @@ static int draw_scene(
         }
     );
     mat4 model_to_camera = mat4_multiply(&view_matrix, model_matrix);
+    // the floor recentres under the camera by whole grid cells, so it never runs out and its lines stay put in the world
+    mat4 floor_to_camera = view_matrix;
+    if (stage) {
+        point floor_centre = {
+            roundf(camera_position.x / stage->grid_spacing) * stage->grid_spacing,
+            0.0f,
+            roundf(camera_position.z / stage->grid_spacing) * stage->grid_spacing,
+            1.0f
+        };
+        mat4 floor_to_world = build_rigid_transform_matrix(NO_TURN, floor_centre, ORIGIN_POSITION);
+        floor_to_camera = mat4_multiply(&view_matrix, &floor_to_world);
+    }
     point light_camera_position = (point){
         view_matrix.m[0][0] * light_world_position.x + view_matrix.m[0][1] * light_world_position.y + view_matrix.m[0][2] * light_world_position.z + view_matrix.m[0][3] * light_world_position.w,
         view_matrix.m[1][0] * light_world_position.x + view_matrix.m[1][1] * light_world_position.y + view_matrix.m[1][2] * light_world_position.z + view_matrix.m[1][3] * light_world_position.w,
@@ -225,14 +244,14 @@ static int draw_scene(
     };
 
     if (look && !wireframe) {
-        float view_array[MODEL_TO_CAMERA_ARRAY_SIZE];
+        float floor_array[MODEL_TO_CAMERA_ARRAY_SIZE];
         float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
-        mat4_to_array(&view_matrix, view_array);
+        mat4_to_array(&floor_to_camera, floor_array);
         mat4_to_array(&model_to_camera, model_to_camera_array);
         // traced light and shadows come from the scene itself, so the planar shadow is left out
         if (stage) {
-            renderer_trace_floor(stage->floor_mesh_id, view_array, stage->grid_spacing,
-                FLOOR_RGB[0], FLOOR_RGB[1], FLOOR_RGB[2], GRID_RGB[0], GRID_RGB[1], GRID_RGB[2]);
+            renderer_trace_floor(stage->floor_mesh_id, floor_array, stage->grid_spacing,
+                FLOOR_RGB[0], FLOOR_RGB[1], FLOOR_RGB[2], GRID_RGB[0], GRID_RGB[1], GRID_RGB[2], stage->fade_start, stage->fade_end);
         }
         const int *rgb = trace_look_rgb(look);
         renderer_trace_mesh(gpu_mesh_id, model_to_camera_array, look->material, rgb[0], rgb[1], rgb[2]);
@@ -243,13 +262,12 @@ static int draw_scene(
         );
     }
 
-    // the floor sits in world space, so the view matrix alone takes it to the camera
     if (stage) {
-        if (!wireframe) draw_mesh_with(stage->floor_mesh_id, 0, &view_matrix, light_camera_position, FLOOR_RGB, GRID_RGB);
-        draw_mesh_with(stage->floor_mesh_id, 1, &view_matrix, light_camera_position, FLOOR_RGB, GRID_RGB);
+        if (!wireframe) draw_mesh_with(stage->floor_mesh_id, 0, &floor_to_camera, light_camera_position, FLOOR_RGB, GRID_RGB, stage->fade_start, stage->fade_end);
+        draw_mesh_with(stage->floor_mesh_id, 1, &floor_to_camera, light_camera_position, FLOOR_RGB, GRID_RGB, stage->fade_start, stage->fade_end);
     }
 
-    draw_mesh_with(gpu_mesh_id, wireframe, &model_to_camera, light_camera_position, FACE_BASE_RGB, ACCENT_RGB);
+    draw_mesh_with(gpu_mesh_id, wireframe, &model_to_camera, light_camera_position, FACE_BASE_RGB, ACCENT_RGB, NO_FADE, NO_FADE);
 
     // the shadow goes last so it blends over the floor and grid, and the model's depth hides what lies behind it
     if (stage && !wireframe) {
@@ -810,7 +828,9 @@ int main(int argc, char *argv[]) {
         subdivision_level_buffers(&subdivisions, 0)->gpu_mesh_id,
         build_planar_shadow_matrix(towards_drop_light, floor_height + SHADOW_LIFT_RADII * model_radius),
         SHADOW_MAX_ALPHA,
-        FLOOR_GRID_SPACING_RADII * model_radius
+        FLOOR_GRID_SPACING_RADII * model_radius,
+        FLOOR_FADE_START_RADII * model_radius,
+        FLOOR_FADE_END_RADII * model_radius
     };
     point drop_camera_default = drop_camera_position(model_radius);
     int drop_mode = 0;
