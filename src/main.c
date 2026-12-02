@@ -13,6 +13,12 @@
 #define DEFAULT_MODEL_NAME "cube"
 #define MODEL_PATH_FORMAT "models/%s.obj"
 #define AUTOSHOT_ENV_VAR "GRAPHIX_AUTOSHOT_PPM"
+#define RECORD_ENV_VAR "GRAPHIX_RECORD_DIR"
+#define RECORD_FPS 25
+#define RECORD_PATH_BUFFER_SIZE 512
+#define RECORD_FRAME_FORMAT "%s/frame_%04d.ppm"
+#define RECORD_FPS_FORMAT "%s/fps.txt"
+#define SPEED_FRACTION_SCALE 1000
 
 #define PI 3.14159265359f
 #define TAU (2.0f * PI)
@@ -46,6 +52,7 @@ static const point FORWARD_FALLBACK = {0.0f, 0.0f, 1.0f, 0.0f};
 static const point RIGHT_FALLBACK = {1.0f, 0.0f, 0.0f, 0.0f};
 static const point CAMERA_CLAMP_FALLBACK = {0.0f, 0.0f, -1.0f, 0.0f};
 static const point ORIGIN_POSITION = {0.0f, 0.0f, 0.0f, 1.0f};
+static const point DEFAULT_CAMERA_FORWARD = {0.0f, 0.0f, 1.0f, 0.0f};
 
 // clears the frame and draws one mesh at the given model angles from the given camera
 static void draw_scene(
@@ -106,6 +113,166 @@ static void draw_scene(
     );
 }
 
+// returns the greatest common divisor of two non-negative integers
+static long greatest_common_divisor(long a, long b) {
+    while (b != 0) {
+        long remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    return a;
+}
+
+// returns seconds until every spin is back at its start, one turn over the gcd of the speeds in rad/s
+static double rotation_loop_seconds(void) {
+    long speeds[] = {
+        labs(lround(MODEL_ROTATE_SPEED_X * SPEED_FRACTION_SCALE)),
+        labs(lround(MODEL_ROTATE_SPEED_Y * SPEED_FRACTION_SCALE)),
+        labs(lround(MODEL_ROTATE_SPEED_Z * SPEED_FRACTION_SCALE))
+    };
+    long divisor = 0;
+    for (int i = 0; i < (int)(sizeof(speeds) / sizeof(speeds[0])); i++) {
+        divisor = greatest_common_divisor(divisor, speeds[i]);
+    }
+    if (divisor == 0) return 0.0;
+    return (double)TAU * SPEED_FRACTION_SCALE / (double)divisor;
+}
+
+// draws one frame of the demo: shaded level 0, wireframe 0 up to the top level, then shaded back down
+static void draw_demo_frame(
+    const subdivision_cache *subdivisions,
+    int frame,
+    int frame_count,
+    int top_level,
+    double loop_seconds,
+    point camera_position,
+    point light_world_position
+) {
+    // every level gets one wireframe and one shaded slot of equal length; the demo opens half a slot in
+    int slot_count = 2 * top_level + 2;
+    int slot = (int)floor((double)frame * slot_count / frame_count + 0.5) % slot_count;
+    int level = 0;
+    int wireframe = 0;
+    if (slot > 0 && slot <= top_level + 1) {
+        level = slot - 1;
+        wireframe = 1;
+    } else if (slot > top_level + 1) {
+        level = slot_count - slot;
+    }
+
+    // time steps by loop over frame count, so the last frame leads exactly into the first
+    double seconds = loop_seconds * frame / frame_count;
+    draw_scene(
+        subdivision_level_buffers(subdivisions, level)->gpu_mesh_id,
+        wireframe,
+        (float)fmod(INITIAL_MODEL_ANGLE_X + MODEL_ROTATE_SPEED_X * seconds, TAU),
+        (float)fmod(INITIAL_MODEL_ANGLE_Y + MODEL_ROTATE_SPEED_Y * seconds, TAU),
+        (float)fmod(INITIAL_MODEL_ANGLE_Z + MODEL_ROTATE_SPEED_Z * seconds, TAU),
+        camera_position,
+        DEFAULT_CAMERA_FORWARD,
+        light_world_position
+    );
+}
+
+// renders one exact rotation loop to numbered ppm frames in dir, with the fps the title bar would show in fps.txt
+static int record_demo(
+    const char *dir,
+    subdivision_cache *subdivisions,
+    point camera_position,
+    point light_world_position
+) {
+    double loop_seconds = rotation_loop_seconds();
+    if (loop_seconds <= 0.0) {
+        fprintf(stderr, "error: the model does not rotate, so there is no loop to record\n");
+        return 0;
+    }
+
+    int top_level = 0;
+    while (top_level < MAX_SUBDIVISION_LEVEL && ensure_subdivision_level(subdivisions, top_level + 1)) {
+        top_level++;
+    }
+
+    int frame_count = (int)lround(loop_seconds * RECORD_FPS);
+    int *rendered = calloc((size_t)frame_count, sizeof(int));
+    double *elapsed = calloc((size_t)frame_count, sizeof(double));
+    if (!rendered || !elapsed) {
+        free(rendered);
+        free(elapsed);
+        fprintf(stderr, "error: could not allocate fps samples for %d frames\n", frame_count);
+        return 0;
+    }
+
+    // measure live fps by redrawing each frame for one frame of wall time, before any capture slows it
+    for (int i = 0; i < frame_count; i++) {
+        double start = glfwGetTime();
+        double now = start;
+        do {
+            if (events_quit()) {
+                free(rendered);
+                free(elapsed);
+                fprintf(stderr, "error: recording stopped before the fps pass finished\n");
+                return 0;
+            }
+            draw_demo_frame(subdivisions, i, frame_count, top_level, loop_seconds, camera_position, light_world_position);
+            update_display();
+            rendered[i]++;
+            now = glfwGetTime();
+        } while (now - start < 1.0 / RECORD_FPS);
+        elapsed[i] = now - start;
+    }
+
+    char path[RECORD_PATH_BUFFER_SIZE];
+    snprintf(path, sizeof(path), RECORD_FPS_FORMAT, dir);
+    FILE *fps_file = fopen(path, "w");
+    if (!fps_file) {
+        free(rendered);
+        free(elapsed);
+        fprintf(stderr, "error: could not open '%s'\n", path);
+        return 0;
+    }
+
+    // the title updates once a second, so each second shows the rate of the second before it, wrapping at the loop
+    int second_count = (frame_count + RECORD_FPS - 1) / RECORD_FPS;
+    int ok = 1;
+    for (int i = 0; i < frame_count && ok; i++) {
+        int previous = (i / RECORD_FPS + second_count - 1) % second_count;
+        int first = previous * RECORD_FPS;
+        int last = first + RECORD_FPS < frame_count ? first + RECORD_FPS : frame_count;
+        long previous_rendered = 0;
+        double previous_elapsed = 0.0;
+        for (int j = first; j < last; j++) {
+            previous_rendered += rendered[j];
+            previous_elapsed += elapsed[j];
+        }
+
+        if (events_quit()) {
+            fprintf(stderr, "error: recording stopped before the capture pass finished\n");
+            ok = 0;
+            break;
+        }
+        draw_demo_frame(subdivisions, i, frame_count, top_level, loop_seconds, camera_position, light_world_position);
+        snprintf(path, sizeof(path), RECORD_FRAME_FORMAT, dir, i);
+        if (!renderer_capture_framebuffer_ppm(path)) {
+            fprintf(stderr, "error: failed to save frame to %s\n", path);
+            ok = 0;
+            break;
+        }
+        fprintf(fps_file, "%.0f\n", previous_rendered / previous_elapsed);
+        update_display();
+    }
+
+    if (fclose(fps_file) != 0) {
+        fprintf(stderr, "error: could not write fps list in '%s'\n", dir);
+        ok = 0;
+    }
+    free(rendered);
+    free(elapsed);
+    if (ok) {
+        printf("recorded %d frames over a %.3f s loop, top level %d\n", frame_count, loop_seconds, top_level);
+    }
+    return ok;
+}
+
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
     // fall back to a default model if none is given
@@ -143,6 +310,15 @@ int main(int argc, char *argv[]) {
         free_mesh(&loaded_mesh);
         fprintf(stderr, "error: failed to build base gpu mesh\n");
         return 1;
+    }
+
+    const char *record_dir = getenv(RECORD_ENV_VAR);
+    if (record_dir) {
+        int recorded = record_demo(record_dir, &subdivisions, default_camera_position, fixed_world_light_position);
+        free_subdivision_cache(&subdivisions);
+        quit_renderer();
+        free_mesh(&loaded_mesh);
+        return recorded ? 0 : 1;
     }
 
     // track frame time for frame-rate independent camera movement

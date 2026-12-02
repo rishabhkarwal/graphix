@@ -1,8 +1,7 @@
 # Graphix
 
 <p align="center">
-  <img src="docs/demo.gif" width="480" alt="cube rotating through wireframe and shaded subdivision levels">
-  <br><sub><i>screen recording roughly halves the fps shown in the gif</i></sub>
+  <img src="docs/demo.webp" width="480" alt="cube rotating through wireframe and shaded subdivision levels">
 </p>
 
 ## Dependencies
@@ -22,7 +21,7 @@ make
 ```bash
 ./graphix <model>          # loads models/<model>.obj
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
-make gif MODEL=<model>     # screen records one loop to var/gifs/<model>.gif
+make demo MODEL=<model>    # renders one loop in a macos window frame to var/demo/<model>.webp
 ```
 
 ## Controls

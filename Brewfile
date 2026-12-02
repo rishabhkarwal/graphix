@@ -1,2 +1,2 @@
 brew "glfw"
-brew "ffmpeg"
+brew "webp"
