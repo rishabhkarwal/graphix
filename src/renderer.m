@@ -37,6 +37,12 @@
 #define SHADER_LIBRARY_PATH "graphix.metallib"
 #define MAX_TRACE_INSTANCES 8
 #define TRACE_SAMPLES_PER_FRAME 4
+// a still view stops tracing at this many samples per pixel, so a converged frame leaves the gpu idle
+#define TRACE_STILL_SAMPLE_LIMIT 1024
+// the traced view runs the gpu for at most this share of the time, so the window server keeps gpu time to draw the desktop
+#define TRACE_GPU_SHARE 0.5
+// a rest never runs longer than this, so a slow frame cannot stall input
+#define TRACE_MAX_REST_SECONDS 0.1
 #define TRACE_THREADGROUP_SIDE 8
 #define TRACE_MATERIAL_FLOOR 4
 #define TRACE_LIGHT_HALF_ANGLE_RADIANS 0.05f
@@ -218,6 +224,12 @@ static id<MTLTexture> trace_sum_texture = nil;
 static trace_scene trace_pending;
 static trace_scene trace_previous;
 static uint32_t trace_sample_index = 0;
+static uint32_t trace_sample_limit = TRACE_STILL_SAMPLE_LIMIT;
+static BOOL trace_snapshot = NO;
+// written by the completion handler of the last traced frame, read on the main thread
+static _Atomic double trace_gpu_seconds = 0.0;
+static double trace_resume_seconds = 0.0;
+static BOOL frame_traced = NO;
 
 // the instance structure is rebuilt each frame, so each frame in flight gets its own copy
 static id<MTLBuffer> trace_descriptor_buffers[MAX_DRAWABLES_IN_FLIGHT];
@@ -941,6 +953,8 @@ void update_display(void) {
                 [present commit];
             } else {
                 [frame_encoder endEncoding];
+                // traced frames wait for the display, so a converged view that only tone maps does not redraw faster than it is shown
+                metal_layer.displaySyncEnabled = frame_traced && !trace_snapshot;
                 [frame_commands presentDrawable:frame_drawable];
                 [frame_commands commit];
             }
@@ -949,6 +963,7 @@ void update_display(void) {
         frame_commands = nil;
         frame_drawable = nil;
         frame_committed = 0;
+        frame_traced = NO;
 
         // updates fps in the window title
         double now = glfwGetTime();
@@ -1192,6 +1207,12 @@ static void encode_tone_map(id<MTLComputeCommandEncoder> encoder, id<MTLTexture>
         threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
 }
 
+// lets a snapshot trace at full speed until it reaches its target
+void renderer_trace_for_snapshot(int samples) {
+    trace_snapshot = YES;
+    if ((uint32_t)samples > trace_sample_limit) trace_sample_limit = (uint32_t)samples;
+}
+
 int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z, int backdrop_b) {
     @autoreleasepool {
         trace_scene scene = trace_pending;
@@ -1225,6 +1246,24 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         }
 
         BOOL changed = memcmp(&scene, &trace_previous, sizeof(scene)) != 0;
+        frame_traced = YES;
+        if (!changed && trace_sample_index >= trace_sample_limit) {
+            // the background clear's encoder ends without drawing, as the tone map covers every pixel
+            [frame_encoder endEncoding];
+            frame_encoder = nil;
+            id<MTLComputeCommandEncoder> tone_map = [frame_commands computeCommandEncoder];
+            encode_tone_map(tone_map, trace_sum_texture, (float)trace_sample_index, frame_drawable.texture);
+            [tone_map endEncoding];
+            return (int)trace_sample_index;
+        }
+
+        double now = CACurrentMediaTime();
+        double rest_seconds = MIN(trace_resume_seconds - now, TRACE_MAX_REST_SECONDS);
+        if (!trace_snapshot && rest_seconds > 0.0) {
+            [NSThread sleepForTimeInterval:rest_seconds];
+            now = CACurrentMediaTime();
+        }
+
         float motion_rows[MAX_TRACE_INSTANCES * MOTION_ROWS_PER_INSTANCE][4];
         write_motion_rows(&scene, &trace_previous, motion_rows);
         trace_previous = scene;
@@ -1267,9 +1306,11 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         }
         dispatch_semaphore_t slots_free = trace_slots_free;
         [frame_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)done;
+            trace_gpu_seconds = done.GPUEndTime - done.GPUStartTime;
             dispatch_semaphore_signal(slots_free);
         }];
+        // frames overlap on the gpu, so traced frames start at least their gpu time over the share apart, taken from the last finished frame
+        trace_resume_seconds = now + trace_gpu_seconds / TRACE_GPU_SHARE;
 
         // the trace covers every pixel, so the background clear's encoder ends without drawing
         [frame_encoder endEncoding];

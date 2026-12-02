@@ -883,6 +883,7 @@ int main(int argc, char *argv[]) {
 
     // t path traces the shaded view, m and c step its material and colour, and shift c opens the colour panel; a traced snapshot waits for its samples
     int trace_view = trace_target > 0;
+    if (trace_target > 0) renderer_trace_for_snapshot(trace_target);
     int trace_samples = 0;
     int was_t_down = 0;
     int was_m_down = 0;
