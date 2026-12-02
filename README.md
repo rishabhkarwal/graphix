@@ -17,7 +17,8 @@ make
 ## Run
 
 ```bash
-./graphix <model>
+./graphix <model>          # loads models/<model>.obj
+make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
 ```
 
 ## Controls

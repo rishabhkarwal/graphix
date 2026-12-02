@@ -7,6 +7,9 @@ SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c
 OBJECTS = $(SOURCES:.c=.o)
 OUTPUT = graphix
 
+MODEL ?= cube
+SHOT_DIR ?= var/shots
+
 all: $(OUTPUT)
 
 $(OUTPUT): $(OBJECTS)
@@ -16,9 +19,13 @@ $(OUTPUT): $(OBJECTS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 run: $(OUTPUT)
-	./$(OUTPUT)
+	./$(OUTPUT) $(MODEL)
+
+# renders one frame of MODEL to SHOT_DIR/MODEL.png and exits
+shot: $(OUTPUT)
+	./scripts/shot.sh $(MODEL) $(SHOT_DIR)
 
 clean:
 	rm -f $(OBJECTS) $(OUTPUT)
 
-.PHONY: all run clean
+.PHONY: all run shot clean
