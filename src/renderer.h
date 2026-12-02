@@ -3,6 +3,9 @@
 
 #include "types.h"
 
+// window points from the view centre per unit of camera x or y at unit depth
+#define RENDERER_PROJECTION_SCALE 800.0f
+
 // window properties
 int init_renderer(int width, int height, const char *title);
 void quit_renderer(void);

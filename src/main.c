@@ -51,6 +51,8 @@
 #define DRAG_SMOOTHING_SECONDS 0.05f
 #define SPIN_SETTLE_SECONDS 1.0f
 #define MIN_FRAME_SECONDS 0.001f
+#define MAX_THROW_METRES_PER_SECOND 12.0f
+#define MIN_GRAB_DEPTH 0.05f
 #define MAX_CAMERA_PITCH_FACTOR 0.49f
 
 #define MODEL_ROTATE_SPEED_X 0.5f
@@ -876,6 +878,8 @@ int main(int argc, char *argv[]) {
     quaternion model_offset = NO_TURN;
     point offset_spin = NO_SPIN;
     point drag_turn_velocity = NO_SPIN;
+    // in drop mode the same drag carries the body across the view and throws it with the drag's recent velocity
+    point drag_move_velocity = NO_SPIN;
     float spin_weight = 1.0f;
     point model_position = ORIGIN_POSITION;
 
@@ -1041,7 +1045,7 @@ int main(int argc, char *argv[]) {
             camera_position.z += camera_forward.z * scroll * CAMERA_ZOOM_SPEED;
         }
 
-        // the model turns about the camera's up and right axes and moves across the view; the falling body ignores both
+        // the model turns about the camera's up and right axes and moves across the view; in drop mode the drag carries the body instead
         float move_across = (float)(key_down(GLFW_KEY_RIGHT) - key_down(GLFW_KEY_LEFT));
         float move_up = (float)(key_down(GLFW_KEY_UP) - key_down(GLFW_KEY_DOWN));
         point camera_up = normalise_vector(cross(camera_forward, move_right), WORLD_UP);
@@ -1068,6 +1072,31 @@ int main(int argc, char *argv[]) {
             offset_spin = drag_turn_velocity;
             spin_weight = 0.0f;
         }
+        if (drop_mode && !grab_held) drag_move_velocity = NO_SPIN;
+        if (drop_mode && grab_held) {
+            // a window point at the body's depth spans depth over the projection scale, so the body stays under the cursor
+            float depth = fmaxf(dot(subtract(body.position, camera_position), camera_forward), MIN_GRAB_DEPTH);
+            float units_per_point = depth / RENDERER_PROJECTION_SCALE;
+            point shift = {
+                (move_right.x * turn_delta_x - camera_up.x * turn_delta_y) * units_per_point,
+                (move_right.y * turn_delta_x - camera_up.y * turn_delta_y) * units_per_point,
+                (move_right.z * turn_delta_x - camera_up.z * turn_delta_y) * units_per_point,
+                0.0f
+            };
+            float frame_seconds = fmaxf(dt, MIN_FRAME_SECONDS);
+            drag_move_velocity.x += (shift.x / frame_seconds - drag_move_velocity.x) * drag_smoothing;
+            drag_move_velocity.y += (shift.y / frame_seconds - drag_move_velocity.y) * drag_smoothing;
+            drag_move_velocity.z += (shift.z / frame_seconds - drag_move_velocity.z) * drag_smoothing;
+            float throw_speed = vector_length(drag_move_velocity);
+            float max_throw_speed = MAX_THROW_METRES_PER_SECOND * body.units_per_metre;
+            point throw_velocity = drag_move_velocity;
+            if (throw_speed > max_throw_speed) {
+                float scale = max_throw_speed / throw_speed;
+                throw_velocity = (point){throw_velocity.x * scale, throw_velocity.y * scale, throw_velocity.z * scale, 0.0f};
+            }
+            point held_position = {body.position.x + shift.x, body.position.y + shift.y, body.position.z + shift.z, 1.0f};
+            hold_rigid_body(&body, held_position, throw_velocity);
+        }
         if (!drop_mode && (move_across != 0.0f || move_up != 0.0f)) {
             model_handled = 1;
             model_position.x += (move_right.x * move_across + camera_up.x * move_up) * MODEL_MOVE_SPEED * dt;
@@ -1075,10 +1104,12 @@ int main(int argc, char *argv[]) {
             model_position.z += (move_right.z * move_across + camera_up.z * move_up) * MODEL_MOVE_SPEED * dt;
         }
 
-        // the drop camera slides with the body across the floor, so a spinning drop stays in frame
+        // the drop camera slides with the body across the floor, so a spinning drop stays in frame; a held body moves under a still camera
         if (drop_mode) {
-            camera_position.x += body.position.x - followed_body_position.x;
-            camera_position.z += body.position.z - followed_body_position.z;
+            if (!grab_held) {
+                camera_position.x += body.position.x - followed_body_position.x;
+                camera_position.z += body.position.z - followed_body_position.z;
+            }
             followed_body_position = body.position;
         }
 
@@ -1145,7 +1176,7 @@ int main(int argc, char *argv[]) {
 
         // the body falls in fixed steps while the spin pauses, so returning to spin resumes the same pose
         if (drop_mode) {
-            advance_rigid_body(&body, dt);
+            if (!grab_held) advance_rigid_body(&body, dt);
             continue;
         }
 

@@ -83,7 +83,6 @@
 
 static const float RENDER_NEAR_DEPTH = 0.05f;
 static const float RENDER_FAR_DEPTH = 200.0f;
-static const float RENDER_PROJECTION_SCALE = 800.0f;
 static const float RENDER_AMBIENT_LIGHT = 0.15f;
 static const float RENDER_DIFFUSE_LIGHT_SCALE = 0.85f;
 static const float SHADOW_RGB[RGB_COMPONENT_COUNT] = {0.0f, 0.0f, 0.0f};
@@ -790,7 +789,7 @@ static draw_uniforms base_uniforms(const float *model_to_camera, float pan_x, fl
     uniforms.pan[1] = pan_y;
     uniforms.lighting_mix[0] = RENDER_AMBIENT_LIGHT;
     uniforms.lighting_mix[1] = RENDER_DIFFUSE_LIGHT_SCALE;
-    uniforms.projection_scale = RENDER_PROJECTION_SCALE;
+    uniforms.projection_scale = RENDERER_PROJECTION_SCALE;
     return uniforms;
 }
 
@@ -1263,8 +1262,8 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.up_camera[0] = up_camera_x;
         frame.up_camera[1] = up_camera_y;
         frame.up_camera[2] = up_camera_z;
-        frame.pixel_to_camera[0] = screen_width * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
-        frame.pixel_to_camera[1] = screen_height * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
+        frame.pixel_to_camera[0] = screen_width * VIEWPORT_HALF_SCALE / RENDERER_PROJECTION_SCALE;
+        frame.pixel_to_camera[1] = screen_height * VIEWPORT_HALF_SCALE / RENDERER_PROJECTION_SCALE;
         frame.depth_range[0] = RENDER_NEAR_DEPTH;
         frame.depth_range[1] = RENDER_FAR_DEPTH;
         frame.sample_count = TRACE_SAMPLES_PER_FRAME;

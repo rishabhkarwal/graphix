@@ -424,6 +424,26 @@ void drop_rigid_body(rigid_body *body, quaternion orientation, point angular_vel
     body->contact_count = 0;
 }
 
+// holds the body still in turn at a position, lifted clear of the floor, with the velocity it leaves with on release
+void hold_rigid_body(rigid_body *body, point position, point velocity) {
+    mat4 rotation = build_rigid_transform_matrix(body->orientation, ORIGIN, ORIGIN);
+    float lowest = 0.0f;
+    for (int i = 0; i < body->body_point_count; i++) {
+        float height = rotate_vector(&rotation, body->body_points[i]).y;
+        if (height < lowest) lowest = height;
+    }
+    body->position = position;
+    body->position.y = fmaxf(position.y, body->floor_height - lowest);
+    body->position.w = 1.0f;
+    body->velocity = velocity;
+    body->velocity.w = 0.0f;
+    body->angular_velocity = ZERO_VECTOR;
+    body->unstepped_seconds = 0.0;
+    body->still_seconds = 0.0f;
+    body->sleeping = 0;
+    body->contact_count = 0;
+}
+
 // advances the body by one fixed step: gravity into velocity, contacts, then position
 void step_rigid_body(rigid_body *body) {
     if (body->sleeping) return;

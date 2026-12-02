@@ -47,6 +47,7 @@ typedef struct {
 
 int init_rigid_body(rigid_body *body, const mesh *source, float floor_height, float units_per_metre);
 void drop_rigid_body(rigid_body *body, quaternion orientation, point angular_velocity);
+void hold_rigid_body(rigid_body *body, point position, point velocity);
 void step_rigid_body(rigid_body *body);
 void advance_rigid_body(rigid_body *body, double seconds);
 mat4 rigid_body_model_matrix(const rigid_body *body);
