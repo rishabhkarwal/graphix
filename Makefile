@@ -28,9 +28,9 @@ run: $(OUTPUT)
 shot: $(OUTPUT)
 	./scripts/shot.sh $(MODEL) $(SHOT_DIR) $(DROP)
 
-# renders one loop of MODEL with a subdivision sweep in a macos window frame to DEMO_DIR/MODEL.webp
+# renders one loop of MODEL with a subdivision sweep in a macos window frame to DEMO_DIR/MODEL.webp, or DROP seconds of a drop to DEMO_DIR/MODEL-drop.webp
 demo: $(OUTPUT)
-	./scripts/demo.sh $(MODEL) $(DEMO_DIR)
+	./scripts/demo.sh $(MODEL) $(DEMO_DIR) $(DROP)
 
 # times subdivision builds and per-level frame times for MODEL, written to BENCH_DIR/MODEL.txt
 bench: $(OUTPUT)

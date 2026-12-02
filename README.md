@@ -23,6 +23,7 @@ make
 make shot MODEL=<model>    # renders one frame to var/shots/<model>.png and exits
 make shot MODEL=<model> DROP=<seconds>  # renders the model that long after a drop to var/shots/<model>-<seconds>s.png
 make demo MODEL=<model>    # renders one loop in a macos window frame to var/demo/<model>.webp
+make demo MODEL=<model> DROP=<seconds>  # renders that long of a drop in a macos window frame to var/demo/<model>-drop.webp
 make bench MODEL=<model>   # times builds and frames per subdivision level to var/bench/<model>.txt
 ```
 

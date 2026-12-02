@@ -102,6 +102,22 @@ typedef struct {
     point light_world_position;
 } spin_recording;
 
+// one frame of a drop recording: where the body is, where the camera follows it and how dark its shadow is
+typedef struct {
+    mat4 model_matrix;
+    point camera_position;
+    float shadow_alpha;
+} drop_frame;
+
+// what the drop recording needs to draw any of its frames
+typedef struct {
+    const drop_frame *frames;
+    int gpu_mesh_id;
+    point camera_forward;
+    point light_world_position;
+    drop_stage stage;
+} drop_recording;
+
 // draws one mesh with the given model and camera matrices in shaded or wireframe mode
 static void draw_mesh_with(int gpu_mesh_id, int wireframe, const mat4 *model_to_camera, point light_camera_position, const int base_rgb[3], const int wire_rgb[3]) {
     float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
@@ -483,6 +499,87 @@ static point drop_camera_position(float model_radius) {
     };
 }
 
+// returns the shadow alpha for the body's height, so the shadow fades as the body rises and its height reads from the floor
+static float drop_shadow_alpha(const rigid_body *body, float model_radius) {
+    float height_above_floor = fmaxf(0.0f, body->position.y - body->floor_height);
+    return SHADOW_MAX_ALPHA / (1.0f + height_above_floor / (SHADOW_FADE_RADII * model_radius));
+}
+
+// draws one frame of the drop demo from its drop_recording
+static void draw_drop_recording_frame(int frame, const void *context) {
+    const drop_recording *recording = context;
+    drop_stage stage = recording->stage;
+    stage.shadow_alpha = recording->frames[frame].shadow_alpha;
+    draw_scene(
+        recording->gpu_mesh_id,
+        0,
+        &recording->frames[frame].model_matrix,
+        recording->frames[frame].camera_position,
+        recording->camera_forward,
+        recording->light_world_position,
+        &stage
+    );
+}
+
+// renders the given seconds of a drop from the given spin to numbered ppm frames in dir, stepping the body at its fixed rate
+static int record_drop(
+    const char *dir,
+    double seconds,
+    rigid_body *body,
+    quaternion orientation,
+    point angular_velocity,
+    float model_radius,
+    point camera_position,
+    point light_world_position,
+    const drop_stage *stage
+) {
+    int frame_count = (int)lround(seconds * RECORD_FPS);
+    if (frame_count < 1) {
+        fprintf(stderr, "error: a drop recording needs at least one frame, so at least %.2f s\n", HALF / RECORD_FPS);
+        return 0;
+    }
+    drop_frame *frames = malloc((size_t)frame_count * sizeof(drop_frame));
+    if (!frames) {
+        fprintf(stderr, "error: could not allocate %d drop frames\n", frame_count);
+        return 0;
+    }
+
+    // frames fall between physics steps, so each frame runs the body up to the step nearest its time
+    drop_rigid_body(body, orientation, angular_velocity);
+    long steps_taken = 0;
+    double asleep_seconds = -1.0;
+    for (int i = 0; i < frame_count; i++) {
+        long target_steps = lround((double)i * PHYSICS_STEPS_PER_SECOND / RECORD_FPS);
+        for (; steps_taken < target_steps; steps_taken++) step_rigid_body(body);
+        if (body->sleeping && asleep_seconds < 0.0) asleep_seconds = (double)i / RECORD_FPS;
+        frames[i].model_matrix = rigid_body_model_matrix(body);
+        frames[i].camera_position = (point){
+            camera_position.x + body->position.x,
+            camera_position.y,
+            camera_position.z + body->position.z,
+            1.0f
+        };
+        frames[i].shadow_alpha = drop_shadow_alpha(body, model_radius);
+    }
+
+    drop_recording recording = {
+        frames,
+        stage->shadow_mesh_id,
+        (point){0.0f, sinf(DROP_CAMERA_PITCH), cosf(DROP_CAMERA_PITCH), 0.0f},
+        light_world_position,
+        *stage
+    };
+    int ok = record_frames(dir, frame_count, draw_drop_recording_frame, &recording);
+    free(frames);
+    if (!ok) return 0;
+    if (asleep_seconds < 0.0) {
+        printf("recorded %d frames over %.2f s of a drop, still moving at the end\n", frame_count, (double)frame_count / RECORD_FPS);
+    } else {
+        printf("recorded %d frames over %.2f s of a drop, at rest from %.2f s\n", frame_count, (double)frame_count / RECORD_FPS, asleep_seconds);
+    }
+    return 1;
+}
+
 // reads the drop seconds for a snapshot from the environment, returning -1 when unset and 0 when invalid
 static int read_drop_seconds(double *out_seconds) {
     const char *text = getenv(DROP_ENV_VAR);
@@ -536,8 +633,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    double drop_seconds = 0.0;
+    int drop_seconds_given = read_drop_seconds(&drop_seconds);
+
+    // with drop seconds set, the recording is of a drop, made once the floor is ready
     const char *record_dir = getenv(RECORD_ENV_VAR);
-    if (record_dir) {
+    if (record_dir && drop_seconds_given < 0) {
         int recorded = record_demo(record_dir, &subdivisions, default_camera_position, fixed_world_light_position);
         free_subdivision_cache(&subdivisions);
         quit_renderer();
@@ -552,9 +653,6 @@ int main(int argc, char *argv[]) {
         free_mesh(&loaded_mesh);
         return benchmarked ? 0 : 1;
     }
-
-    double drop_seconds = 0.0;
-    int drop_seconds_given = read_drop_seconds(&drop_seconds);
 
     // drop mode sets the model on a floor under gravity, lit from high to one side so it casts a shadow
     float floor_height = -FLOOR_DEPTH_RADII * model_radius;
@@ -592,6 +690,25 @@ int main(int argc, char *argv[]) {
     int drop_mode = 0;
     int was_p_down = 0;
     point followed_body_position = ORIGIN_POSITION;
+
+    if (record_dir) {
+        int recorded = record_drop(
+            record_dir,
+            drop_seconds,
+            &body,
+            quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z),
+            spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z),
+            model_radius,
+            drop_camera_default,
+            drop_light_world_position,
+            &stage
+        );
+        free_rigid_body(&body);
+        free_subdivision_cache(&subdivisions);
+        quit_renderer();
+        free_mesh(&loaded_mesh);
+        return recorded ? 0 : 1;
+    }
 
     // a snapshot of a drop runs the fixed steps up front, so the frame is the same on every machine
     if (drop_seconds_given > 0) {
@@ -754,9 +871,7 @@ int main(int argc, char *argv[]) {
             ? rigid_body_model_matrix(&body)
             : build_transform_matrix(model_angle_x, model_angle_y, model_angle_z, ORIGIN_POSITION);
 
-        // the shadow fades as the body rises, so its height reads from the floor
-        float height_above_floor = fmaxf(0.0f, body.position.y - floor_height);
-        stage.shadow_alpha = SHADOW_MAX_ALPHA / (1.0f + height_above_floor / (SHADOW_FADE_RADII * model_radius));
+        stage.shadow_alpha = drop_shadow_alpha(&body, model_radius);
 
         draw_scene(
             subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,

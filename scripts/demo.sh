@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# usage: scripts/demo.sh <model> <output/>
+# usage: scripts/demo.sh <model> <output/> [drop_seconds]
 # renders models/<model>.obj through one exact rotation loop with an even subdivision sweep, frames it in a macos window and writes <output/><model>.webp
+# with drop_seconds, renders that many seconds of a drop instead and writes <output/><model>-drop.webp
 # kills the renderer after 120 s so a hung window cannot block the caller
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    echo "usage: $0 <model> <output/>" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "usage: $0 <model> <output/> [drop_seconds]" >&2
     exit 2
 fi
 
 model="$1"
 output_dir="${2%/}"
-frames="$output_dir/$model-frames"
-webp="$output_dir/$model.webp"
+name="$model"
+if [[ $# -eq 3 ]]; then
+    export GRAPHIX_DROP_SECONDS="$3"
+    name="$model-drop"
+fi
+frames="$output_dir/$name-frames"
+webp="$output_dir/$name.webp"
 # matches RECORD_FPS in src/main.c
 frame_ms=40
 mkdir -p "$output_dir"
