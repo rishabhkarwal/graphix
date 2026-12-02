@@ -3,7 +3,7 @@ CC = clang
 CFLAGS = -Wall -Wextra -O2 -std=c99 -I/opt/homebrew/include -DGL_SILENCE_DEPRECATION
 LDFLAGS = -L/opt/homebrew/lib -lglfw -framework OpenGL -lm
 
-SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c
+SOURCES = src/main.c src/renderer.c src/loader.c src/math_3D.c src/mesh_build.c src/subdivision.c
 OBJECTS = $(SOURCES:.c=.o)
 OUTPUT = graphix
 

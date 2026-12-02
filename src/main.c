@@ -1,7 +1,7 @@
 #include "renderer.h"
 #include "loader.h"
 #include "math_3D.h"
-#include "mesh_build.h"
+#include "subdivision.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -77,11 +77,9 @@ int main(int argc, char *argv[]) {
     // set up the display window
     if (!init_renderer(WINDOW_WIDTH, WINDOW_HEIGHT, "Graphix")) return 1;
 
-    mesh_buffers drawable_mesh = {0};
-    drawable_mesh.gpu_mesh_id = -1;
-
-    if (!build_mesh_buffers(&loaded_mesh, &drawable_mesh)) {
-        free_mesh_buffers(&drawable_mesh);
+    subdivision_cache subdivisions;
+    if (!init_subdivision_cache(&loaded_mesh, &subdivisions)) {
+        free_subdivision_cache(&subdivisions);
         quit_renderer();
         free_mesh(&loaded_mesh);
         printf("Error: failed to build base GPU mesh\n");
@@ -97,6 +95,11 @@ int main(int argc, char *argv[]) {
     // toggles pure wireframe mode (off by default)
     int wireframe_view = 0;
     int was_space_down = 0;
+
+    // subdivision raises the triangle count by four per level to stress the renderer
+    int subdivision_level = 0;
+    int was_plus_down = 0;
+    int was_minus_down = 0;
 
     // camera controls in first-person style
     point camera_position = default_camera_position;
@@ -121,6 +124,20 @@ int main(int argc, char *argv[]) {
             wireframe_view = !wireframe_view;
         }
         was_space_down = is_space_down;
+
+        // step the subdivision level on + and - key press edges
+        int is_plus_down = key_down(GLFW_KEY_EQUAL);
+        int is_minus_down = key_down(GLFW_KEY_MINUS);
+        if (is_plus_down && !was_plus_down && subdivision_level < MAX_SUBDIVISION_LEVEL) {
+            if (ensure_subdivision_level(&subdivisions, subdivision_level + 1)) {
+                subdivision_level++;
+            }
+        }
+        if (is_minus_down && !was_minus_down && subdivision_level > 0) {
+            subdivision_level--;
+        }
+        was_plus_down = is_plus_down;
+        was_minus_down = is_minus_down;
 
         // reset camera on R key press edge
         int is_r_down = key_down(GLFW_KEY_R);
@@ -232,7 +249,7 @@ int main(int argc, char *argv[]) {
         mat4_to_array(&model_to_camera, model_to_camera_array);
 
         renderer_draw_mesh(
-            drawable_mesh.gpu_mesh_id,
+            subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,
             model_to_camera_array,
             ZERO_PAN_OFFSET,
             ZERO_PAN_OFFSET,
@@ -275,7 +292,7 @@ int main(int argc, char *argv[]) {
     }
 
     // prevent memory leaks
-    free_mesh_buffers(&drawable_mesh);
+    free_subdivision_cache(&subdivisions);
 
     quit_renderer();
     free_mesh(&loaded_mesh);

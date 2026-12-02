@@ -11,6 +11,8 @@
 #define EDGE_BUCKET_LOAD_NUMERATOR 3LL
 #define EDGE_BUCKET_LOAD_DENOMINATOR 2LL
 #define EDGE_BUCKET_MIN_COUNT 17LL
+#define SUBDIVIDED_TRIANGLES_PER_TRIANGLE 4
+#define MAX_SUBDIVIDED_TRIANGLES 3000000
 
 // ensures triangle winding is outward after centring
 void orient_mesh_triangles_outward(const point *points, triangle *triangles, int triangle_count) {
@@ -55,6 +57,28 @@ static int edge_bucket_count_for_items(int item_count) {
     if (suggested > INT_MAX) return 0;
 
     return (int)suggested;
+}
+
+// looks up an edge index from a chained hash table
+static int find_edge_index_hashed(
+    const edge *edges,
+    const int *buckets,
+    const int *next_indices,
+    int bucket_count,
+    int start,
+    int end
+) {
+    int bucket = (int)(edge_hash(start, end) % (unsigned int)bucket_count);
+    int edge_index = buckets[bucket];
+
+    while (edge_index >= 0) {
+        if (edges[edge_index].start == start && edges[edge_index].end == end) {
+            return edge_index;
+        }
+        edge_index = next_indices[edge_index];
+    }
+
+    return -1;
 }
 
 // builds a unique undirected edge list from triangle indices
@@ -186,5 +210,100 @@ int build_mesh_buffers(const mesh *source, mesh_buffers *buffers) {
 
     if (buffers->gpu_mesh_id < 0) return 0;
     buffers->built = 1;
+    return 1;
+}
+
+// splits every triangle into four at its edge midpoints and uploads the result
+int build_subdivided_mesh_buffers(const mesh_buffers *previous, mesh_buffers *next) {
+    *next = (mesh_buffers){0};
+    next->gpu_mesh_id = -1;
+
+    // each level has four times the triangles, so cap it before memory runs out
+    if (previous->triangle_count > MAX_SUBDIVIDED_TRIANGLES / SUBDIVIDED_TRIANGLES_PER_TRIANGLE) return 0;
+    if (!previous->edges || previous->edge_count <= 0) return 0;
+
+    const edge *source_edges = previous->edges;
+    int source_edge_count = previous->edge_count;
+
+    next->point_count = previous->point_count + source_edge_count;
+    next->triangle_count = previous->triangle_count * SUBDIVIDED_TRIANGLES_PER_TRIANGLE;
+
+    next->points = malloc((size_t)next->point_count * sizeof(point));
+    next->triangles = malloc((size_t)next->triangle_count * sizeof(triangle));
+    if (!next->points || !next->triangles) return 0;
+
+    for (int i = 0; i < previous->point_count; i++) {
+        next->points[i] = previous->points[i];
+    }
+
+    // one new point per edge, indexed after the existing points in edge order
+    for (int i = 0; i < source_edge_count; i++) {
+        int a = source_edges[i].start;
+        int b = source_edges[i].end;
+        next->points[previous->point_count + i] = midpoint(previous->points[a], previous->points[b]);
+    }
+
+    int bucket_count = edge_bucket_count_for_items(source_edge_count);
+    if (bucket_count <= 0) return 0;
+
+    int *next_indices = malloc((size_t)source_edge_count * sizeof(int));
+    int *buckets = malloc((size_t)bucket_count * sizeof(int));
+    if (!next_indices || !buckets) {
+        free(next_indices);
+        free(buckets);
+        return 0;
+    }
+
+    for (int i = 0; i < bucket_count; i++) {
+        buckets[i] = -1;
+    }
+
+    for (int i = 0; i < source_edge_count; i++) {
+        int bucket = (int)(edge_hash(source_edges[i].start, source_edges[i].end) % (unsigned int)bucket_count);
+        next_indices[i] = buckets[bucket];
+        buckets[bucket] = i;
+    }
+
+    int out_triangle_index = 0;
+    for (int i = 0; i < previous->triangle_count; i++) {
+        triangle t = previous->triangles[i];
+
+        int ab = find_edge_index_hashed(source_edges, buckets, next_indices, bucket_count, t.a < t.b ? t.a : t.b, t.a < t.b ? t.b : t.a);
+        int bc = find_edge_index_hashed(source_edges, buckets, next_indices, bucket_count, t.b < t.c ? t.b : t.c, t.b < t.c ? t.c : t.b);
+        int ca = find_edge_index_hashed(source_edges, buckets, next_indices, bucket_count, t.c < t.a ? t.c : t.a, t.c < t.a ? t.a : t.c);
+
+        if (ab < 0 || bc < 0 || ca < 0) {
+            free(next_indices);
+            free(buckets);
+            return 0;
+        }
+
+        int ab_index = previous->point_count + ab;
+        int bc_index = previous->point_count + bc;
+        int ca_index = previous->point_count + ca;
+
+        // children keep the parent winding, so no reorientation is needed
+        next->triangles[out_triangle_index++] = (triangle){t.a, ab_index, ca_index};
+        next->triangles[out_triangle_index++] = (triangle){ab_index, t.b, bc_index};
+        next->triangles[out_triangle_index++] = (triangle){ca_index, bc_index, t.c};
+        next->triangles[out_triangle_index++] = (triangle){ab_index, bc_index, ca_index};
+    }
+
+    free(next_indices);
+    free(buckets);
+
+    if (!build_mesh_unique_edges(next->triangles, next->triangle_count, &next->edges, &next->edge_count)) return 0;
+
+    next->gpu_mesh_id = renderer_upload_mesh(
+        next->points,
+        next->point_count,
+        next->triangles,
+        next->triangle_count,
+        next->edges,
+        next->edge_count
+    );
+
+    if (next->gpu_mesh_id < 0) return 0;
+    next->built = 1;
     return 1;
 }
