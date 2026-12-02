@@ -375,7 +375,11 @@ float get_scroll_offset(void) {
 int renderer_capture_framebuffer_ppm(const char *path) {
     if (!path || !screen) return 0;
 
-    int byte_count = screen_width * screen_height * RGB_COMPONENT_COUNT;
+    // read at framebuffer size, which is a multiple of the window size on retina displays
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(screen, &width, &height);
+    int byte_count = width * height * RGB_COMPONENT_COUNT;
     if (byte_count <= 0) return 0;
 
     unsigned char *pixels = malloc((size_t)byte_count);
@@ -383,7 +387,7 @@ int renderer_capture_framebuffer_ppm(const char *path) {
 
     glReadBuffer(GL_BACK);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, screen_width, screen_height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
 
     FILE *out = fopen(path, "wb");
     if (!out) {
@@ -391,14 +395,14 @@ int renderer_capture_framebuffer_ppm(const char *path) {
         return 0;
     }
 
-    fprintf(out, "P6\n%d %d\n255\n", screen_width, screen_height);
+    fprintf(out, "P6\n%d %d\n255\n", width, height);
 
     // glReadPixels returns bottom-up rows; write top-down for normal image orientation.
-    for (int y = screen_height - 1; y >= 0; y--) {
+    for (int y = height - 1; y >= 0; y--) {
         fwrite(
-            pixels + (size_t)y * (size_t)screen_width * RGB_COMPONENT_COUNT,
+            pixels + (size_t)y * (size_t)width * RGB_COMPONENT_COUNT,
             1,
-            (size_t)screen_width * RGB_COMPONENT_COUNT,
+            (size_t)width * RGB_COMPONENT_COUNT,
             out
         );
     }
