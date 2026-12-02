@@ -458,8 +458,13 @@ void step_rigid_body(rigid_body *body) {
     float inverse_inertia[AXIS_COUNT][AXIS_COUNT];
     world_inverse_inertia(body, &rotation, inverse_inertia);
 
-    find_contacts(body, &rotation, inverse_inertia);
-    solve_contacts(body, inverse_inertia);
+    // no vertex can reach the floor while the bounding sphere is clear of it
+    if (body->position.y - body->bounding_radius > body->floor_height) {
+        body->contact_count = 0;
+    } else {
+        find_contacts(body, &rotation, inverse_inertia);
+        solve_contacts(body, inverse_inertia);
+    }
 
     body->position = add_scaled(body->position, body->velocity, STEP_SECONDS);
     body->position.w = 1.0f;
