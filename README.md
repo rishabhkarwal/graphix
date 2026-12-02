@@ -1,7 +1,8 @@
 # Graphix
 
 <p align="center">
-  <img src="docs/demo.webp" width="480" alt="cube rotating through wireframe and shaded subdivision levels">
+  <img src="docs/spin.webp" width="400" alt="cube rotating through wireframe and shaded subdivision levels">
+  <img src="docs/drop.webp" width="400" alt="cube dropping onto a floor, bouncing and settling">
 </p>
 
 ## Dependencies
