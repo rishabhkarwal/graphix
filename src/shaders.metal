@@ -326,7 +326,7 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
     return min(radiance, float3(SAMPLE_CLAMP));
 }
 
-// adds the frame's samples for one pixel to its running sum and writes the tone-mapped average
+// adds the frame's samples for one pixel to its running sum
 kernel void trace_kernel(
     uint2 pixel [[thread_position_in_grid]],
     constant trace_frame &frame [[buffer(0)]],
