@@ -1,6 +1,6 @@
 #include "renderer.h"
+#define GLFW_INCLUDE_GLCOREARB
 #include <GLFW/glfw3.h>
-#include <OpenGL/glext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -17,8 +17,14 @@
 #define FPS_UPDATE_INTERVAL_SECONDS 1.0
 #define WINDOW_TITLE_BUFFER_SIZE 64
 #define NANOSECONDS_PER_MILLISECOND 1000000.0
+#define GL_CONTEXT_MAJOR_VERSION 4
+#define GL_CONTEXT_MINOR_VERSION 1
+#define POSITION_ATTRIBUTE 0
+#define DRAW_MODE_COUNT 2
 
 typedef struct {
+    GLuint vao_triangles;
+    GLuint vao_lines;
     GLuint vbo_positions;
     GLuint ibo_triangles;
     GLuint ibo_lines;
@@ -40,7 +46,6 @@ static int was_left_mouse_down = 0;
 
 static GLuint shader_program = 0;
 static GLuint gpu_timer_query = 0;
-static GLint position_attr = -1;
 static GLint viewport_half_uniform = -1;
 static GLint depth_range_uniform = -1;
 static GLint model_to_camera_uniform = -1;
@@ -63,14 +68,14 @@ static int mesh_count = 0;
 static int mesh_capacity = 0;
 
 static const char *vertex_shader_source =
-    "#version 120\n"
-    "attribute vec3 a_position;\n"
+    "#version 410\n"
+    "layout(location = 0) in vec3 a_position;\n"
     "uniform mat4 u_model_to_camera;\n"
     "uniform vec2 u_viewport_half;\n"
     "uniform vec2 u_depth_range;\n"
     "uniform float u_projection_scale;\n"
     "uniform vec2 u_pan;\n"
-    "varying vec3 v_camera_pos;\n"
+    "out vec3 v_camera_pos;\n"
     "void main() {\n"
     "  vec4 camera_pos = u_model_to_camera * vec4(a_position, 1.0);\n"
     "  float near_depth = u_depth_range.x;\n"
@@ -90,16 +95,17 @@ static const char *vertex_shader_source =
     "}\n";
 
 static const char *fragment_shader_source =
-    "#version 120\n"
+    "#version 410\n"
     "uniform vec2 u_lighting_mix;\n"
     "uniform vec3 u_light_camera;\n"
     "uniform int u_use_lighting;\n"
     "uniform vec3 u_base_colour;\n"
     "uniform vec3 u_wire_colour;\n"
-    "varying vec3 v_camera_pos;\n"
+    "in vec3 v_camera_pos;\n"
+    "out vec4 frag_colour;\n"
     "void main() {\n"
     "  if (u_use_lighting == 0) {\n"
-    "    gl_FragColor = vec4(u_wire_colour, 1.0);\n"
+    "    frag_colour = vec4(u_wire_colour, 1.0);\n"
     "    return;\n"
     "  }\n"
     "  // the camera looks down +z with y up, so this cross product of screen derivatives faces the viewer\n"
@@ -110,7 +116,7 @@ static const char *fragment_shader_source =
     "  vec3 to_light_camera = normalize(u_light_camera - v_camera_pos);\n"
     "  float diffuse = max(dot(normal_camera, to_light_camera), 0.0);\n"
     "  float intensity = min(1.0, u_lighting_mix.x + u_lighting_mix.y * diffuse);\n"
-    "  gl_FragColor = vec4(u_base_colour * intensity, 1.0);\n"
+    "  frag_colour = vec4(u_base_colour * intensity, 1.0);\n"
     "}\n";
 
 // compiles a single shader stage and reports compile errors
@@ -155,7 +161,6 @@ static GLuint create_shader_program(void) {
 
     glAttachShader(program, vertex_shader);
     glAttachShader(program, fragment_shader);
-    glBindAttribLocation(program, 0, "a_position");
     glLinkProgram(program);
 
     GLint linked = 0;
@@ -199,6 +204,8 @@ static int ensure_mesh_capacity(int required_count) {
 static void free_mesh_gpu_resources(gpu_mesh *mesh) {
     if (!mesh || !mesh->in_use) return;
 
+    if (mesh->vao_triangles) glDeleteVertexArrays(1, &mesh->vao_triangles);
+    if (mesh->vao_lines) glDeleteVertexArrays(1, &mesh->vao_lines);
     if (mesh->vbo_positions) glDeleteBuffers(1, &mesh->vbo_positions);
     if (mesh->ibo_triangles) glDeleteBuffers(1, &mesh->ibo_triangles);
     if (mesh->ibo_lines) glDeleteBuffers(1, &mesh->ibo_lines);
@@ -232,8 +239,16 @@ int init_renderer(int width, int height, const char *title) {
     
     // minimal opengl config to lock aspect ratio
     glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    // macos only offers 4.1 as a forward-compatible core profile
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, GL_CONTEXT_MAJOR_VERSION);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, GL_CONTEXT_MINOR_VERSION);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
     screen = glfwCreateWindow(width, height, title, NULL, NULL);
-    if (!screen) return 0;
+    if (!screen) {
+        fprintf(stderr, "error: could not create an opengl %d.%d core window\n", GL_CONTEXT_MAJOR_VERSION, GL_CONTEXT_MINOR_VERSION);
+        return 0;
+    }
     
     glfwMakeContextCurrent(screen);
     glfwSwapInterval(0); // 0 = unlocked fps, 1 = vsync (monitor refresh rate)
@@ -249,7 +264,6 @@ int init_renderer(int width, int height, const char *title) {
     shader_program = create_shader_program();
     if (!shader_program) return 0;
 
-    position_attr = glGetAttribLocation(shader_program, "a_position");
     viewport_half_uniform = glGetUniformLocation(shader_program, "u_viewport_half");
     depth_range_uniform = glGetUniformLocation(shader_program, "u_depth_range");
     model_to_camera_uniform = glGetUniformLocation(shader_program, "u_model_to_camera");
@@ -354,15 +368,15 @@ int renderer_begin_gpu_timer(void) {
             return 0;
         }
     }
-    glBeginQuery(GL_TIME_ELAPSED_EXT, gpu_timer_query);
+    glBeginQuery(GL_TIME_ELAPSED, gpu_timer_query);
     return 1;
 }
 
 // stops timing gpu work and waits for the result in milliseconds
 double renderer_end_gpu_timer_ms(void) {
-    glEndQuery(GL_TIME_ELAPSED_EXT);
-    GLuint64EXT nanoseconds = 0;
-    glGetQueryObjectui64vEXT(gpu_timer_query, GL_QUERY_RESULT, &nanoseconds);
+    glEndQuery(GL_TIME_ELAPSED);
+    GLuint64 nanoseconds = 0;
+    glGetQueryObjectui64v(gpu_timer_query, GL_QUERY_RESULT, &nanoseconds);
     return (double)nanoseconds / NANOSECONDS_PER_MILLISECOND;
 }
 
@@ -451,11 +465,13 @@ int renderer_upload_mesh(
     }
 
     gpu_mesh mesh = {0};
+    glGenVertexArrays(1, &mesh.vao_triangles);
+    glGenVertexArrays(1, &mesh.vao_lines);
     glGenBuffers(1, &mesh.vbo_positions);
     glGenBuffers(1, &mesh.ibo_triangles);
     glGenBuffers(1, &mesh.ibo_lines);
     mesh.in_use = 1;
-    if (!mesh.vbo_positions || !mesh.ibo_triangles || !mesh.ibo_lines) {
+    if (!mesh.vao_triangles || !mesh.vao_lines || !mesh.vbo_positions || !mesh.ibo_triangles || !mesh.ibo_lines) {
         fprintf(stderr, "error: could not create mesh buffers\n");
         free_mesh_gpu_resources(&mesh);
         free(position_data);
@@ -478,6 +494,17 @@ int renderer_upload_mesh(
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ibo_lines);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, (size_t)edge_count * EDGE_VERTEX_COUNT * sizeof(unsigned int), line_indices, GL_STATIC_DRAW);
 
+    // each draw mode keeps its own vertex array, so drawing binds one object instead of setting up attributes
+    GLuint vertex_arrays[] = {mesh.vao_triangles, mesh.vao_lines};
+    GLuint index_buffers[] = {mesh.ibo_triangles, mesh.ibo_lines};
+    for (int i = 0; i < DRAW_MODE_COUNT; i++) {
+        glBindVertexArray(vertex_arrays[i]);
+        glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo_positions);
+        glEnableVertexAttribArray(POSITION_ATTRIBUTE);
+        glVertexAttribPointer(POSITION_ATTRIBUTE, RGB_COMPONENT_COUNT, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffers[i]);
+    }
+    glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
@@ -532,14 +559,10 @@ void renderer_draw_mesh(
     glUniform3f(base_colour_uniform, base_r / COLOUR_MAX_COMPONENT, base_g / COLOUR_MAX_COMPONENT, base_b / COLOUR_MAX_COMPONENT);
     glUniform3f(wire_colour_uniform, wire_r / COLOUR_MAX_COMPONENT, wire_g / COLOUR_MAX_COMPONENT, wire_b / COLOUR_MAX_COMPONENT);
 
-    glEnableVertexAttribArray((GLuint)position_attr);
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo_positions);
-    glVertexAttribPointer((GLuint)position_attr, RGB_COMPONENT_COUNT, GL_FLOAT, GL_FALSE, 0, (const void *)0);
-
     if (wireframe) {
         glUniform1i(use_lighting_uniform, 0);
         glDisable(GL_CULL_FACE);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ibo_lines);
+        glBindVertexArray(mesh->vao_lines);
         glDrawElements(GL_LINES, mesh->line_index_count, GL_UNSIGNED_INT, (const void *)0);
     } else {
         glUniform1i(use_lighting_uniform, 1);
@@ -547,13 +570,11 @@ void renderer_draw_mesh(
         glCullFace(GL_BACK);
         glFrontFace(GL_CW);
 
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ibo_triangles);
+        glBindVertexArray(mesh->vao_triangles);
         glDrawElements(GL_TRIANGLES, mesh->triangle_index_count, GL_UNSIGNED_INT, (const void *)0);
     }
 
-    glDisableVertexAttribArray((GLuint)position_attr);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
     glUseProgram(0);
 }
 
