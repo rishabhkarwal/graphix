@@ -297,11 +297,8 @@ static int reduce_contacts(const rigid_body *body, int candidate_count, int chos
     return count;
 }
 
-// collects floor contacts at the current pose, reduces them, sets their targets and warm-starts them from the last step
+// collects floor contacts at the current pose, reduces them and sets their targets
 static void find_contacts(rigid_body *body, const mat4 *rotation, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT]) {
-    contact previous[MAX_CONTACTS];
-    int previous_count = body->contact_count;
-    for (int i = 0; i < previous_count; i++) previous[i] = body->contacts[i];
     body->contact_count = 0;
 
     int candidate_count = 0;
@@ -309,7 +306,6 @@ static void find_contacts(rigid_body *body, const mat4 *rotation, const float in
         point offset = rotate_vector(rotation, body->body_points[i]);
         float depth = body->floor_height - (body->position.y + offset.y);
         if (depth <= 0.0f) continue;
-        body->candidate_indices[candidate_count] = i;
         body->candidate_depths[candidate_count] = depth;
         body->candidate_offsets[candidate_count] = offset;
         candidate_count++;
@@ -321,12 +317,10 @@ static void find_contacts(rigid_body *body, const mat4 *rotation, const float in
     float restitution_threshold = RESTITUTION_THRESHOLD_METRES_PER_SECOND * body->units_per_metre;
     float slop = PENETRATION_SLOP_METRES * body->units_per_metre;
 
-    // targets come from the velocity before any impulse this step, so warm-starting cannot hide an impact
     for (int i = 0; i < chosen_count; i++) {
         int candidate = chosen[i];
         contact *c = &body->contacts[i];
         *c = (contact){0};
-        c->point_index = body->candidate_indices[candidate];
         c->offset = body->candidate_offsets[candidate];
         c->depth = body->candidate_depths[candidate];
         c->normal_mass = effective_mass(body, inverse_inertia, c->offset, FLOOR_NORMAL);
@@ -338,27 +332,11 @@ static void find_contacts(rigid_body *body, const mat4 *rotation, const float in
         float bounce = normal_speed < -restitution_threshold ? -RESTITUTION * normal_speed : 0.0f;
         float push_out = BAUMGARTE_FACTOR / STEP_SECONDS * fmaxf(c->depth - slop, 0.0f);
         c->bias = fmaxf(bounce, push_out);
-
-        for (int j = 0; j < previous_count; j++) {
-            if (previous[j].point_index != c->point_index) continue;
-            c->normal_impulse = previous[j].normal_impulse;
-            c->tangent_impulse[0] = previous[j].tangent_impulse[0];
-            c->tangent_impulse[1] = previous[j].tangent_impulse[1];
-            break;
-        }
     }
     body->contact_count = chosen_count;
-
-    for (int i = 0; i < chosen_count; i++) {
-        contact *c = &body->contacts[i];
-        point impulse = add_scaled(ZERO_VECTOR, FLOOR_NORMAL, c->normal_impulse);
-        impulse = add_scaled(impulse, FLOOR_TANGENTS[0], c->tangent_impulse[0]);
-        impulse = add_scaled(impulse, FLOOR_TANGENTS[1], c->tangent_impulse[1]);
-        apply_impulse(body, inverse_inertia, c->offset, impulse);
-    }
 }
 
-// runs sequential impulses, clamping each contact's accumulated impulse rather than each step's
+// runs sequential impulses, clamping each contact's impulse accumulated over the iterations rather than each iteration's
 static void solve_contacts(rigid_body *body, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT]) {
     for (int iteration = 0; iteration < SOLVER_ITERATIONS; iteration++) {
         for (int i = 0; i < body->contact_count; i++) {
@@ -400,10 +378,9 @@ int init_rigid_body(rigid_body *body, const mesh *source, float floor_height, fl
 
     int count = source->point_count;
     body->body_points = malloc((size_t)count * sizeof(point));
-    body->candidate_indices = malloc((size_t)count * sizeof(int));
     body->candidate_depths = malloc((size_t)count * sizeof(float));
     body->candidate_offsets = malloc((size_t)count * sizeof(point));
-    if (!body->body_points || !body->candidate_indices || !body->candidate_depths || !body->candidate_offsets) {
+    if (!body->body_points || !body->candidate_depths || !body->candidate_offsets) {
         free_rigid_body(body);
         fprintf(stderr, "error: could not allocate %d rigid body points\n", count);
         return 0;
@@ -509,11 +486,9 @@ mat4 rigid_body_model_matrix(const rigid_body *body) {
 // frees the body's point buffers
 void free_rigid_body(rigid_body *body) {
     free(body->body_points);
-    free(body->candidate_indices);
     free(body->candidate_depths);
     free(body->candidate_offsets);
     body->body_points = NULL;
-    body->candidate_indices = NULL;
     body->candidate_depths = NULL;
     body->candidate_offsets = NULL;
     body->body_point_count = 0;

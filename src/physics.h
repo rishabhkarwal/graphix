@@ -7,9 +7,8 @@
 #define PHYSICS_STEPS_PER_SECOND 240
 #define MAX_CONTACTS 4
 
-// one vertex touching the floor, with the impulses it carries into the next step
+// one vertex touching the floor, with the impulses the solver has gathered for it this step
 typedef struct {
-    int point_index;
     point offset;
     float depth;
     float normal_mass;
@@ -42,7 +41,6 @@ typedef struct {
 
     contact contacts[MAX_CONTACTS];
     int contact_count;
-    int *candidate_indices;
     float *candidate_depths;
     point *candidate_offsets;
 } rigid_body;
