@@ -9,6 +9,7 @@ void quit_renderer(void);
 int events_quit(void);
 int key_down(int key);
 void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y);
+void get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y);
 float get_scroll_offset(void);
 int renderer_capture_framebuffer_ppm(const char *path);
 void renderer_framebuffer_size(int *out_width, int *out_height);

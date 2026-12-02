@@ -161,9 +161,15 @@ static double last_time = 0;
 static int frames = 0;
 static double current_fps = DEFAULT_FPS_VALUE;
 static float scroll_offset = 0.0f;
-static double last_cursor_x = 0.0;
-static double last_cursor_y = 0.0;
-static int was_left_mouse_down = 0;
+// where the cursor was on the last read of one mouse button's drag, and whether the button was down then
+typedef struct {
+    int was_down;
+    double last_x;
+    double last_y;
+} mouse_drag;
+
+static mouse_drag left_drag = {0};
+static mouse_drag right_drag = {0};
 
 static id<MTLDevice> device = nil;
 static id<MTLCommandQueue> queue = nil;
@@ -455,9 +461,8 @@ int init_renderer(int width, int height, const char *title) {
         // set scroll callback for camera zoom
         glfwSetScrollCallback(screen, scroll_callback);
 
-        // initialise drag tracking from current cursor position
-        glfwGetCursorPos(screen, &last_cursor_x, &last_cursor_y);
-        was_left_mouse_down = 0;
+        left_drag = (mouse_drag){0};
+        right_drag = (mouse_drag){0};
 
         last_time = glfwGetTime();
         return 1;
@@ -521,10 +526,8 @@ int key_down(int key) {
     return glfwGetKey(screen, key) == GLFW_PRESS;
 }
 
-// returns cursor delta while left mouse button is held
-void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
-    if (!out_delta_x || !out_delta_y) return;
-
+// writes the cursor's movement since the last read while the button stays held, or zero
+static void read_mouse_drag(int button, mouse_drag *drag, float *out_delta_x, float *out_delta_y) {
     *out_delta_x = 0.0f;
     *out_delta_y = 0.0f;
     if (!screen) return;
@@ -533,15 +536,27 @@ void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
     double cursor_y = 0.0;
     glfwGetCursorPos(screen, &cursor_x, &cursor_y);
 
-    int is_left_mouse_down = glfwGetMouseButton(screen, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    if (is_left_mouse_down && was_left_mouse_down) {
-        *out_delta_x = (float)(cursor_x - last_cursor_x);
-        *out_delta_y = (float)(cursor_y - last_cursor_y);
+    int is_down = glfwGetMouseButton(screen, button) == GLFW_PRESS;
+    if (is_down && drag->was_down) {
+        *out_delta_x = (float)(cursor_x - drag->last_x);
+        *out_delta_y = (float)(cursor_y - drag->last_y);
     }
 
-    last_cursor_x = cursor_x;
-    last_cursor_y = cursor_y;
-    was_left_mouse_down = is_left_mouse_down;
+    drag->last_x = cursor_x;
+    drag->last_y = cursor_y;
+    drag->was_down = is_down;
+}
+
+// returns cursor delta while left mouse button is held
+void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
+    if (!out_delta_x || !out_delta_y) return;
+    read_mouse_drag(GLFW_MOUSE_BUTTON_LEFT, &left_drag, out_delta_x, out_delta_y);
+}
+
+// returns cursor delta while right mouse button is held
+void get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
+    if (!out_delta_x || !out_delta_y) return;
+    read_mouse_drag(GLFW_MOUSE_BUTTON_RIGHT, &right_drag, out_delta_x, out_delta_y);
 }
 
 // returns and resets accumulated scroll delta

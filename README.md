@@ -41,7 +41,9 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space |
 | <kbd>Left click</kbd> + drag | Pan camera |
 | Scroll | Zoom in/out |
-| <kbd>R</kbd> | Reset camera to default position |
+| Right click + drag, or <kbd>Shift</kbd> + left click + drag | Turn the model, which stops its spin |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the model across the view, which stops its spin |
+| <kbd>R</kbd> | Reset camera to default position, and set the model spinning at the centre again |
 | <kbd>P</kbd> | Drop the model onto a floor, or return it to spinning |
 | <kbd>+</kbd> | Increase subdivision level |
 | <kbd>-</kbd> | Decrease subdivision level |

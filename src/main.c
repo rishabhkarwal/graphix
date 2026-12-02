@@ -46,6 +46,8 @@
 #define CAMERA_MOVE_SPEED 6.0f
 #define CAMERA_ZOOM_SPEED 0.5f
 #define MOUSE_LOOK_SENSITIVITY 0.0025f
+#define MODEL_TURN_SENSITIVITY 0.01f
+#define MODEL_MOVE_SPEED 3.0f
 #define MAX_CAMERA_PITCH_FACTOR 0.49f
 
 #define MODEL_ROTATE_SPEED_X 0.5f
@@ -106,6 +108,8 @@ static const point FORWARD_FALLBACK = {0.0f, 0.0f, 1.0f, 0.0f};
 static const point RIGHT_FALLBACK = {1.0f, 0.0f, 0.0f, 0.0f};
 static const point CAMERA_CLAMP_FALLBACK = {0.0f, 0.0f, -1.0f, 0.0f};
 static const point ORIGIN_POSITION = {0.0f, 0.0f, 0.0f, 1.0f};
+static const point NO_SPIN = {0.0f, 0.0f, 0.0f, 0.0f};
+static const quaternion NO_TURN = {1.0f, 0.0f, 0.0f, 0.0f};
 static const point DEFAULT_CAMERA_FORWARD = {0.0f, 0.0f, 1.0f, 0.0f};
 static const point TOWARDS_DROP_LIGHT = {-0.4f, 1.0f, -0.3f, 0.0f};
 
@@ -850,6 +854,11 @@ int main(int argc, char *argv[]) {
     float max_camera_pitch = PI * MAX_CAMERA_PITCH_FACTOR;
     int was_r_down = 0;
 
+    // turning or moving the model by hand stops its spin, and r sets it spinning at the origin again
+    int model_held = 0;
+    quaternion model_orientation = NO_TURN;
+    point model_position = ORIGIN_POSITION;
+
     // primary game loop
     while (1) {
         double current_time = glfwGetTime();
@@ -905,9 +914,15 @@ int main(int argc, char *argv[]) {
         int is_r_down = key_down(GLFW_KEY_R);
         if (is_p_down && !was_p_down) {
             drop_mode = !drop_mode;
-            if (drop_mode) {
+            if (drop_mode && model_held) {
+                drop_rigid_body(&body, model_orientation, NO_SPIN);
+            } else if (drop_mode) {
                 drop_rigid_body(&body, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z), spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z));
             }
+        }
+        if (is_r_down && !was_r_down) {
+            model_held = 0;
+            model_position = ORIGIN_POSITION;
         }
 
         // reset camera to the current mode's view on r key press edge, or when the mode changes
@@ -921,10 +936,19 @@ int main(int argc, char *argv[]) {
         was_p_down = is_p_down;
         was_r_down = is_r_down;
 
-        // rotate camera while left mouse button is held and dragged
+        // rotate camera while left mouse button is held and dragged; with shift held, or with the right button, the drag turns the model
         float drag_delta_x = 0.0f;
         float drag_delta_y = 0.0f;
         get_left_mouse_drag_delta(&drag_delta_x, &drag_delta_y);
+        float turn_delta_x = 0.0f;
+        float turn_delta_y = 0.0f;
+        get_right_mouse_drag_delta(&turn_delta_x, &turn_delta_y);
+        if (key_down(GLFW_KEY_LEFT_SHIFT) || key_down(GLFW_KEY_RIGHT_SHIFT)) {
+            turn_delta_x += drag_delta_x;
+            turn_delta_y += drag_delta_y;
+            drag_delta_x = 0.0f;
+            drag_delta_y = 0.0f;
+        }
         camera_yaw += drag_delta_x * MOUSE_LOOK_SENSITIVITY;
         camera_pitch -= drag_delta_y * MOUSE_LOOK_SENSITIVITY;
 
@@ -978,6 +1002,30 @@ int main(int argc, char *argv[]) {
             camera_position.z += camera_forward.z * scroll * CAMERA_ZOOM_SPEED;
         }
 
+        // the model turns about the camera's up and right axes and moves across the view; the falling body ignores both
+        float move_across = (float)(key_down(GLFW_KEY_RIGHT) - key_down(GLFW_KEY_LEFT));
+        float move_up = (float)(key_down(GLFW_KEY_UP) - key_down(GLFW_KEY_DOWN));
+        if (!drop_mode && (turn_delta_x != 0.0f || turn_delta_y != 0.0f || move_across != 0.0f || move_up != 0.0f)) {
+            if (!model_held) {
+                model_orientation = quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z);
+                model_held = 1;
+            }
+            point camera_up = normalise_vector(cross(camera_forward, move_right), WORLD_UP);
+            // a turn about up by a positive angle carries the side facing the camera to its left, so a rightward drag turns by a negative one
+            float turn_up = -turn_delta_x * MODEL_TURN_SENSITIVITY;
+            float turn_right = -turn_delta_y * MODEL_TURN_SENSITIVITY;
+            point turn = {
+                camera_up.x * turn_up + move_right.x * turn_right,
+                camera_up.y * turn_up + move_right.y * turn_right,
+                camera_up.z * turn_up + move_right.z * turn_right,
+                0.0f
+            };
+            model_orientation = quaternion_integrate(model_orientation, turn, 1.0f);
+            model_position.x += (move_right.x * move_across + camera_up.x * move_up) * MODEL_MOVE_SPEED * dt;
+            model_position.y += (move_right.y * move_across + camera_up.y * move_up) * MODEL_MOVE_SPEED * dt;
+            model_position.z += (move_right.z * move_across + camera_up.z * move_up) * MODEL_MOVE_SPEED * dt;
+        }
+
         // the drop camera slides with the body across the floor, so a spinning drop stays in frame
         if (drop_mode) {
             camera_position.x += body.position.x - followed_body_position.x;
@@ -986,7 +1034,7 @@ int main(int argc, char *argv[]) {
         }
 
         // keep the camera outside the model volume, which moves with the body in drop mode
-        point model_centre = drop_mode ? body.position : ORIGIN_POSITION;
+        point model_centre = drop_mode ? body.position : model_position;
         point from_model = subtract(camera_position, model_centre);
         if (vector_length(from_model) < minimum_camera_distance) {
             from_model = normalise_vector(from_model, CAMERA_CLAMP_FALLBACK);
@@ -998,6 +1046,8 @@ int main(int argc, char *argv[]) {
 
         mat4 model_matrix = drop_mode
             ? rigid_body_model_matrix(&body)
+            : model_held
+            ? build_rigid_transform_matrix(model_orientation, model_position, ORIGIN_POSITION)
             : build_transform_matrix(model_angle_x, model_angle_y, model_angle_z, ORIGIN_POSITION);
 
         stage.shadow_alpha = drop_shadow_alpha(&body, model_radius);
@@ -1045,6 +1095,8 @@ int main(int argc, char *argv[]) {
             advance_rigid_body(&body, dt);
             continue;
         }
+
+        if (model_held) continue;
 
         // rotate the model so the form stays readable as 3d
         model_angle_x += MODEL_ROTATE_SPEED_X * dt;
