@@ -30,6 +30,7 @@ quaternion quaternion_from_euler(float pitch, float yaw, float roll);
 quaternion quaternion_multiply(quaternion a, quaternion b);
 quaternion quaternion_conjugate(quaternion q);
 quaternion quaternion_normalise(quaternion q);
+point quaternion_rotate(quaternion q, point v);
 quaternion quaternion_integrate(quaternion q, point angular_velocity, float seconds);
 mat4 build_rigid_transform_matrix(quaternion orientation, point position, point pivot);
 mat4 build_planar_shadow_matrix(point towards_light, float plane_height);

@@ -551,11 +551,11 @@ int key_down(int key) {
     return glfwGetKey(screen, key) == GLFW_PRESS;
 }
 
-// writes the cursor's movement since the last read while the button stays held, or zero
-static void read_mouse_drag(int button, mouse_drag *drag, float *out_delta_x, float *out_delta_y) {
+// writes the cursor's movement since the last read while the button stays held, or zero, and returns whether it is held
+static int read_mouse_drag(int button, mouse_drag *drag, float *out_delta_x, float *out_delta_y) {
     *out_delta_x = 0.0f;
     *out_delta_y = 0.0f;
-    if (!screen) return;
+    if (!screen) return 0;
 
     double cursor_x = 0.0;
     double cursor_y = 0.0;
@@ -570,18 +570,19 @@ static void read_mouse_drag(int button, mouse_drag *drag, float *out_delta_x, fl
     drag->last_x = cursor_x;
     drag->last_y = cursor_y;
     drag->was_down = is_down;
+    return is_down;
 }
 
-// returns cursor delta while left mouse button is held
-void get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
-    if (!out_delta_x || !out_delta_y) return;
-    read_mouse_drag(GLFW_MOUSE_BUTTON_LEFT, &left_drag, out_delta_x, out_delta_y);
+// writes cursor delta while left mouse button is held, and returns whether it is held
+int get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
+    if (!out_delta_x || !out_delta_y) return 0;
+    return read_mouse_drag(GLFW_MOUSE_BUTTON_LEFT, &left_drag, out_delta_x, out_delta_y);
 }
 
-// returns cursor delta while right mouse button is held
-void get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
-    if (!out_delta_x || !out_delta_y) return;
-    read_mouse_drag(GLFW_MOUSE_BUTTON_RIGHT, &right_drag, out_delta_x, out_delta_y);
+// writes cursor delta while right mouse button is held, and returns whether it is held
+int get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
+    if (!out_delta_x || !out_delta_y) return 0;
+    return read_mouse_drag(GLFW_MOUSE_BUTTON_RIGHT, &right_drag, out_delta_x, out_delta_y);
 }
 
 // shows the system colour panel starting from the given 0-255 colour, which becomes the picked colour

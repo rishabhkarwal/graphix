@@ -48,6 +48,9 @@
 #define MOUSE_LOOK_SENSITIVITY 0.0025f
 #define MODEL_TURN_SENSITIVITY 0.01f
 #define MODEL_MOVE_SPEED 3.0f
+#define DRAG_SMOOTHING_SECONDS 0.05f
+#define SPIN_SETTLE_SECONDS 1.0f
+#define MIN_FRAME_SECONDS 0.001f
 #define MAX_CAMERA_PITCH_FACTOR 0.49f
 
 #define MODEL_ROTATE_SPEED_X 0.5f
@@ -868,9 +871,12 @@ int main(int argc, char *argv[]) {
     float max_camera_pitch = PI * MAX_CAMERA_PITCH_FACTOR;
     int was_r_down = 0;
 
-    // turning or moving the model by hand stops its spin, and r sets it spinning at the origin again
-    int model_held = 0;
-    quaternion model_orientation = NO_TURN;
+    // a hand turn is an offset on top of the spin; it keeps the drag's momentum after release while the spin eases back in, and r clears it
+    int model_handled = 0;
+    quaternion model_offset = NO_TURN;
+    point offset_spin = NO_SPIN;
+    point drag_turn_velocity = NO_SPIN;
+    float spin_weight = 1.0f;
     point model_position = ORIGIN_POSITION;
 
     // primary game loop
@@ -936,14 +942,25 @@ int main(int argc, char *argv[]) {
         int is_r_down = key_down(GLFW_KEY_R);
         if (is_p_down && !was_p_down) {
             drop_mode = !drop_mode;
-            if (drop_mode && model_held) {
-                drop_rigid_body(&body, model_orientation, NO_SPIN);
-            } else if (drop_mode) {
-                drop_rigid_body(&body, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z), spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z));
+            if (drop_mode) {
+                // the body leaves with the spin it has on screen, the eased default spin carried by the offset plus the offset's own
+                quaternion pose = quaternion_multiply(model_offset, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z));
+                point base_spin = quaternion_rotate(model_offset, spin_angular_velocity(model_angle_x, model_angle_y, model_angle_z));
+                point spin = {
+                    offset_spin.x + base_spin.x * spin_weight,
+                    offset_spin.y + base_spin.y * spin_weight,
+                    offset_spin.z + base_spin.z * spin_weight,
+                    0.0f
+                };
+                drop_rigid_body(&body, pose, spin);
             }
         }
         if (is_r_down && !was_r_down) {
-            model_held = 0;
+            model_handled = 0;
+            model_offset = NO_TURN;
+            offset_spin = NO_SPIN;
+            drag_turn_velocity = NO_SPIN;
+            spin_weight = 1.0f;
             model_position = ORIGIN_POSITION;
         }
 
@@ -961,10 +978,10 @@ int main(int argc, char *argv[]) {
         // rotate camera while left mouse button is held and dragged; with shift held, or with the right button, the drag turns the model
         float drag_delta_x = 0.0f;
         float drag_delta_y = 0.0f;
-        get_left_mouse_drag_delta(&drag_delta_x, &drag_delta_y);
+        int left_held = get_left_mouse_drag_delta(&drag_delta_x, &drag_delta_y);
         float turn_delta_x = 0.0f;
         float turn_delta_y = 0.0f;
-        get_right_mouse_drag_delta(&turn_delta_x, &turn_delta_y);
+        int grab_held = get_right_mouse_drag_delta(&turn_delta_x, &turn_delta_y) || (is_shift_down && left_held);
         if (is_shift_down) {
             turn_delta_x += drag_delta_x;
             turn_delta_y += drag_delta_y;
@@ -1027,12 +1044,11 @@ int main(int argc, char *argv[]) {
         // the model turns about the camera's up and right axes and moves across the view; the falling body ignores both
         float move_across = (float)(key_down(GLFW_KEY_RIGHT) - key_down(GLFW_KEY_LEFT));
         float move_up = (float)(key_down(GLFW_KEY_UP) - key_down(GLFW_KEY_DOWN));
-        if (!drop_mode && (turn_delta_x != 0.0f || turn_delta_y != 0.0f || move_across != 0.0f || move_up != 0.0f)) {
-            if (!model_held) {
-                model_orientation = quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z);
-                model_held = 1;
-            }
-            point camera_up = normalise_vector(cross(camera_forward, move_right), WORLD_UP);
+        point camera_up = normalise_vector(cross(camera_forward, move_right), WORLD_UP);
+        float drag_smoothing = 1.0f - expf(-dt / DRAG_SMOOTHING_SECONDS);
+        if (!drop_mode && !grab_held) drag_turn_velocity = NO_SPIN;
+        if (!drop_mode && grab_held) {
+            model_handled = 1;
             // a turn about up by a positive angle carries the side facing the camera to its left, so a rightward drag turns by a negative one
             float turn_up = -turn_delta_x * MODEL_TURN_SENSITIVITY;
             float turn_right = -turn_delta_y * MODEL_TURN_SENSITIVITY;
@@ -1042,7 +1058,18 @@ int main(int argc, char *argv[]) {
                 camera_up.z * turn_up + move_right.z * turn_right,
                 0.0f
             };
-            model_orientation = quaternion_integrate(model_orientation, turn, 1.0f);
+            model_offset = quaternion_integrate(model_offset, turn, 1.0f);
+
+            // the grabbed model holds still apart from the drag, and lets go with the drag's recent turn rate
+            float frame_seconds = fmaxf(dt, MIN_FRAME_SECONDS);
+            drag_turn_velocity.x += (turn.x / frame_seconds - drag_turn_velocity.x) * drag_smoothing;
+            drag_turn_velocity.y += (turn.y / frame_seconds - drag_turn_velocity.y) * drag_smoothing;
+            drag_turn_velocity.z += (turn.z / frame_seconds - drag_turn_velocity.z) * drag_smoothing;
+            offset_spin = drag_turn_velocity;
+            spin_weight = 0.0f;
+        }
+        if (!drop_mode && (move_across != 0.0f || move_up != 0.0f)) {
+            model_handled = 1;
             model_position.x += (move_right.x * move_across + camera_up.x * move_up) * MODEL_MOVE_SPEED * dt;
             model_position.y += (move_right.y * move_across + camera_up.y * move_up) * MODEL_MOVE_SPEED * dt;
             model_position.z += (move_right.z * move_across + camera_up.z * move_up) * MODEL_MOVE_SPEED * dt;
@@ -1068,8 +1095,12 @@ int main(int argc, char *argv[]) {
 
         mat4 model_matrix = drop_mode
             ? rigid_body_model_matrix(&body)
-            : model_held
-            ? build_rigid_transform_matrix(model_orientation, model_position, ORIGIN_POSITION)
+            : model_handled
+            ? build_rigid_transform_matrix(
+                quaternion_multiply(model_offset, quaternion_from_euler(model_angle_x, model_angle_y, model_angle_z)),
+                model_position,
+                ORIGIN_POSITION
+            )
             : build_transform_matrix(model_angle_x, model_angle_y, model_angle_z, ORIGIN_POSITION);
 
         stage.shadow_alpha = drop_shadow_alpha(&body, model_radius);
@@ -1118,12 +1149,20 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        if (model_held) continue;
+        // a released hand turn coasts and slows while the default spin returns, both on the same time constant
+        if (!grab_held) {
+            float settle_keep = expf(-dt / SPIN_SETTLE_SECONDS);
+            model_offset = quaternion_integrate(model_offset, offset_spin, dt);
+            offset_spin.x *= settle_keep;
+            offset_spin.y *= settle_keep;
+            offset_spin.z *= settle_keep;
+            spin_weight = 1.0f - (1.0f - spin_weight) * settle_keep;
+        }
 
         // rotate the model so the form stays readable as 3d
-        model_angle_x += MODEL_ROTATE_SPEED_X * dt;
-        model_angle_y += MODEL_ROTATE_SPEED_Y * dt;
-        model_angle_z += MODEL_ROTATE_SPEED_Z * dt;
+        model_angle_x += MODEL_ROTATE_SPEED_X * spin_weight * dt;
+        model_angle_y += MODEL_ROTATE_SPEED_Y * spin_weight * dt;
+        model_angle_z += MODEL_ROTATE_SPEED_Z * spin_weight * dt;
 
         model_angle_x = fmodf(model_angle_x, TAU);
         model_angle_y = fmodf(model_angle_y, TAU);

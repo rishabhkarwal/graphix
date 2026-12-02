@@ -184,6 +184,15 @@ quaternion quaternion_normalise(quaternion q) {
     return (quaternion){q.w / length, q.x / length, q.y / length, q.z / length};
 }
 
+// rotates a direction by a unit quaternion
+point quaternion_rotate(quaternion q, point v) {
+    quaternion turned = quaternion_multiply(
+        quaternion_multiply(q, (quaternion){0.0f, v.x, v.y, v.z}),
+        quaternion_conjugate(q)
+    );
+    return (point){turned.x, turned.y, turned.z, 0.0f};
+}
+
 // advances an orientation by a world-space angular velocity in rad/s over the given seconds
 quaternion quaternion_integrate(quaternion q, point angular_velocity, float seconds) {
     // dq/dt = 0.5 * (0, w) * q, then renormalise to stop drift off the unit sphere
