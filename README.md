@@ -2,6 +2,8 @@
 
 ![Demo](docs/demo.gif)
 
+<sub><i>screen recording roughly halves the fps shown in the gif</i></sub>
+
 ## Dependencies
 
 ```bash
