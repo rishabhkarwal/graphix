@@ -16,6 +16,7 @@ int key_down(int key);
 int get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y);
 int get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y);
 float get_scroll_offset(void);
+void get_cursor_offset(float *out_x, float *out_y);
 void renderer_show_colour_panel(int r, int g, int b);
 void renderer_picked_colour(int out_rgb[3]);
 int renderer_capture_framebuffer_ppm(const char *path);

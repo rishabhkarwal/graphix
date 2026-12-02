@@ -24,6 +24,13 @@
 #define AXIS_COUNT 3
 #define INTEGRAL_COUNT 10
 #define TANGENT_COUNT 2
+#define GRAB_FREQUENCY_HZ 4.0f
+#define GRAB_DAMPING_RATIO 0.7f
+#define GRAB_MAX_FORCE_GRAVITIES 30.0f
+#define GRAB_ANGULAR_DAMPING_PER_SECOND 1.5f
+#define MAX_RELEASE_METRES_PER_SECOND 12.0f
+#define RAY_PARALLEL_EPSILON 1e-12f
+#define TWO_PI 6.28318531f
 
 static const point ORIGIN = {0.0f, 0.0f, 0.0f, 1.0f};
 static const point ZERO_VECTOR = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -32,6 +39,16 @@ static const point FLOOR_TANGENTS[TANGENT_COUNT] = {
     {1.0f, 0.0f, 0.0f, 0.0f},
     {0.0f, 0.0f, 1.0f, 0.0f}
 };
+
+// a soft point-to-target spring for one step, solved alongside the contacts, after box2d's mouse joint
+typedef struct {
+    point offset;
+    point bias;
+    float inverse_k[AXIS_COUNT][AXIS_COUNT];
+    float softness;
+    float max_impulse;
+    point impulse;
+} grab_joint;
 
 // mass, centre of mass and inertia about the centre of mass, at unit density
 typedef struct {
@@ -336,9 +353,55 @@ static void find_contacts(rigid_body *body, const mat4 *rotation, const float in
     body->contact_count = chosen_count;
 }
 
-// runs sequential impulses, clamping each contact's impulse accumulated over the iterations rather than each iteration's
-static void solve_contacts(rigid_body *body, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT]) {
+// sets up the grab spring for this step; the softness turns the stiff constraint into a damped spring of the chosen frequency
+static void prepare_grab(const rigid_body *body, const mat4 *rotation, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT], grab_joint *joint) {
+    float mass = 1.0f / body->inverse_mass;
+    float omega = TWO_PI * GRAB_FREQUENCY_HZ;
+    float damping = 2.0f * mass * GRAB_DAMPING_RATIO * omega;
+    float stiffness = mass * omega * omega;
+    joint->softness = 1.0f / (STEP_SECONDS * (damping + STEP_SECONDS * stiffness));
+    float error_scale = STEP_SECONDS * stiffness * joint->softness;
+
+    joint->offset = rotate_vector(rotation, body->grab_offset);
+    point error = subtract(add_scaled(body->position, joint->offset, 1.0f), body->grab_target);
+    joint->bias = add_scaled(ZERO_VECTOR, error, error_scale);
+    joint->bias.w = 0.0f;
+
+    // column j is the velocity change at the point from a unit impulse along axis j
+    double k[AXIS_COUNT][AXIS_COUNT];
+    for (int j = 0; j < AXIS_COUNT; j++) {
+        point axis = ZERO_VECTOR;
+        if (j == 0) axis.x = 1.0f;
+        if (j == 1) axis.y = 1.0f;
+        if (j == 2) axis.z = 1.0f;
+        point turn = multiply3(inverse_inertia, cross(joint->offset, axis));
+        point change = add_scaled(add_scaled(ZERO_VECTOR, axis, body->inverse_mass + joint->softness), cross(turn, joint->offset), 1.0f);
+        k[0][j] = change.x;
+        k[1][j] = change.y;
+        k[2][j] = change.z;
+    }
+    invert3(k, joint->inverse_k);
+    joint->max_impulse = GRAB_MAX_FORCE_GRAVITIES * mass * GRAVITY_METRES_PER_SECOND_SQUARED * body->units_per_metre * STEP_SECONDS;
+    joint->impulse = ZERO_VECTOR;
+}
+
+// pulls the grabbed point towards its target, capping the step's total impulse so a far target cannot fling the body
+static void solve_grab(rigid_body *body, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT], grab_joint *joint) {
+    point speed = contact_velocity(body, joint->offset);
+    point wanted = add_scaled(add_scaled(speed, joint->bias, 1.0f), joint->impulse, joint->softness);
+    point change = multiply3(joint->inverse_k, wanted);
+    point old_impulse = joint->impulse;
+    joint->impulse = add_scaled(joint->impulse, change, -1.0f);
+    float length = vector_length(joint->impulse);
+    if (length > joint->max_impulse) joint->impulse = add_scaled(ZERO_VECTOR, joint->impulse, joint->max_impulse / length);
+    joint->impulse.w = 0.0f;
+    apply_impulse(body, inverse_inertia, joint->offset, subtract(joint->impulse, old_impulse));
+}
+
+// runs sequential impulses over the grab and the contacts, clamping each impulse accumulated over the iterations rather than each iteration's
+static void solve_contacts(rigid_body *body, const float inverse_inertia[AXIS_COUNT][AXIS_COUNT], grab_joint *joint) {
     for (int iteration = 0; iteration < SOLVER_ITERATIONS; iteration++) {
+        if (joint) solve_grab(body, inverse_inertia, joint);
         for (int i = 0; i < body->contact_count; i++) {
             contact *c = &body->contacts[i];
 
@@ -421,27 +484,62 @@ void drop_rigid_body(rigid_body *body, quaternion orientation, point angular_vel
     body->unstepped_seconds = 0.0;
     body->still_seconds = 0.0f;
     body->sleeping = 0;
+    body->grabbed = 0;
     body->contact_count = 0;
 }
 
-// holds the body still in turn at a position, lifted clear of the floor, with the velocity it leaves with on release
-void hold_rigid_body(rigid_body *body, point position, point velocity) {
-    mat4 rotation = build_rigid_transform_matrix(body->orientation, ORIGIN, ORIGIN);
-    float lowest = 0.0f;
-    for (int i = 0; i < body->body_point_count; i++) {
-        float height = rotate_vector(&rotation, body->body_points[i]).y;
-        if (height < lowest) lowest = height;
+// returns the distance along the ray, in lengths of direction, to the nearest surface of the body, or -1 on a miss;
+// the hit is written as an offset from the centre of mass in the body frame
+float pick_rigid_body(const rigid_body *body, const triangle *triangles, int triangle_count, point origin, point direction, point *out_grab_offset) {
+    quaternion to_body = quaternion_conjugate(body->orientation);
+    point local_origin = quaternion_rotate(to_body, subtract(origin, body->position));
+    point local_direction = quaternion_rotate(to_body, direction);
+    local_origin.w = 0.0f;
+    local_direction.w = 0.0f;
+
+    // moller-trumbore, two-sided, so an open mesh can be picked from inside as well
+    float nearest = -1.0f;
+    for (int t = 0; t < triangle_count; t++) {
+        point p0 = body->body_points[triangles[t].a];
+        point edge1 = subtract(body->body_points[triangles[t].b], p0);
+        point edge2 = subtract(body->body_points[triangles[t].c], p0);
+        point across = cross(local_direction, edge2);
+        float determinant = dot(edge1, across);
+        if (fabsf(determinant) < RAY_PARALLEL_EPSILON) continue;
+        float inverse_determinant = 1.0f / determinant;
+        point from_corner = subtract(local_origin, p0);
+        float u = dot(from_corner, across) * inverse_determinant;
+        if (u < 0.0f || u > 1.0f) continue;
+        point up = cross(from_corner, edge1);
+        float v = dot(local_direction, up) * inverse_determinant;
+        if (v < 0.0f || u + v > 1.0f) continue;
+        float distance = dot(edge2, up) * inverse_determinant;
+        if (distance > 0.0f && (nearest < 0.0f || distance < nearest)) nearest = distance;
     }
-    body->position = position;
-    body->position.y = fmaxf(position.y, body->floor_height - lowest);
-    body->position.w = 1.0f;
-    body->velocity = velocity;
-    body->velocity.w = 0.0f;
-    body->angular_velocity = ZERO_VECTOR;
-    body->unstepped_seconds = 0.0;
-    body->still_seconds = 0.0f;
+    if (nearest >= 0.0f) {
+        *out_grab_offset = add_scaled(local_origin, local_direction, nearest);
+        out_grab_offset->w = 0.0f;
+    }
+    return nearest;
+}
+
+// holds the body at a point, pulling that point towards the target under gravity and contacts, so an off-centre grab tilts it
+void grab_rigid_body(rigid_body *body, point grab_offset, point target) {
+    body->grabbed = 1;
+    body->grab_offset = grab_offset;
+    body->grab_offset.w = 0.0f;
+    body->grab_target = target;
+    body->grab_target.w = 1.0f;
     body->sleeping = 0;
-    body->contact_count = 0;
+    body->still_seconds = 0.0f;
+}
+
+// lets go of a held body, which keeps its motion, capped so a fast flick cannot launch it out of view
+void release_rigid_body(rigid_body *body) {
+    body->grabbed = 0;
+    float speed = vector_length(body->velocity);
+    float max_speed = MAX_RELEASE_METRES_PER_SECOND * body->units_per_metre;
+    if (speed > max_speed) body->velocity = add_scaled(ZERO_VECTOR, body->velocity, max_speed / speed);
 }
 
 // advances the body by one fixed step: gravity into velocity, contacts, then position
@@ -460,20 +558,25 @@ void step_rigid_body(rigid_body *body) {
         body->contact_count = 0;
     } else {
         find_contacts(body, &rotation, inverse_inertia);
-        solve_contacts(body, inverse_inertia);
     }
+    grab_joint joint;
+    if (body->grabbed) prepare_grab(body, &rotation, inverse_inertia, &joint);
+    if (body->grabbed || body->contact_count > 0) solve_contacts(body, inverse_inertia, body->grabbed ? &joint : NULL);
 
     body->position = add_scaled(body->position, body->velocity, STEP_SECONDS);
     body->position.w = 1.0f;
     body->orientation = quaternion_integrate(body->orientation, body->angular_velocity, STEP_SECONDS);
 
     float linear_keep = 1.0f / (1.0f + STEP_SECONDS * LINEAR_DAMPING_PER_SECOND);
-    float angular_keep = 1.0f / (1.0f + STEP_SECONDS * ANGULAR_DAMPING_PER_SECOND);
+    // a held body is steadied by the hand, so it swings down to rest rather than rocking for many seconds
+    float angular_damping = ANGULAR_DAMPING_PER_SECOND + (body->grabbed ? GRAB_ANGULAR_DAMPING_PER_SECOND : 0.0f);
+    float angular_keep = 1.0f / (1.0f + STEP_SECONDS * angular_damping);
     body->velocity = add_scaled(ZERO_VECTOR, body->velocity, linear_keep);
     body->angular_velocity = add_scaled(ZERO_VECTOR, body->angular_velocity, angular_keep);
 
     float sleep_speed = SLEEP_LINEAR_METRES_PER_SECOND * body->units_per_metre;
-    int still = body->contact_count > 0
+    int still = !body->grabbed
+        && body->contact_count > 0
         && vector_length(body->velocity) < sleep_speed
         && vector_length(body->angular_velocity) < SLEEP_ANGULAR_RADIANS_PER_SECOND;
     body->still_seconds = still ? body->still_seconds + STEP_SECONDS : 0.0f;

@@ -43,7 +43,7 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | <kbd>Left click</kbd> + drag | Pan camera |
 | Scroll | Zoom in/out |
 | Right click + drag, or <kbd>Shift</kbd> + left click + drag | Grab and turn the model; let go mid-drag to fling it, and it settles back into its spin |
-| Right click + drag in drop mode | Carry the body across the view; let go mid-drag to throw it |
+| Right click + drag in drop mode | Pick the body up by the point under the cursor, so it hangs, tilts and swings; let go mid-drag to throw it |
 | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the model across the view |
 | <kbd>R</kbd> | Reset camera to default position, and set the model spinning at the centre again |
 | <kbd>P</kbd> | Drop the model onto an endless floor, or return it to spinning |

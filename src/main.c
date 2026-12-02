@@ -51,7 +51,6 @@
 #define DRAG_SMOOTHING_SECONDS 0.05f
 #define SPIN_SETTLE_SECONDS 1.0f
 #define MIN_FRAME_SECONDS 0.001f
-#define MAX_THROW_METRES_PER_SECOND 12.0f
 #define MIN_GRAB_DEPTH 0.05f
 #define MAX_CAMERA_PITCH_FACTOR 0.49f
 
@@ -841,6 +840,9 @@ int main(int argc, char *argv[]) {
     int drop_mode = 0;
     int was_p_down = 0;
     point followed_body_position = ORIGIN_POSITION;
+    // the picked body point and its depth from the camera, fixed for the length of a grab
+    point grab_offset = {0.0f, 0.0f, 0.0f, 0.0f};
+    float grab_depth = 0.0f;
 
     if (record_dir) {
         int recorded = record_drop(
@@ -904,7 +906,6 @@ int main(int argc, char *argv[]) {
     point offset_spin = NO_SPIN;
     point drag_turn_velocity = NO_SPIN;
     // in drop mode the same drag carries the body across the view and throws it with the drag's recent velocity
-    point drag_move_velocity = NO_SPIN;
     float spin_weight = 1.0f;
     point model_position = ORIGIN_POSITION;
 
@@ -1097,30 +1098,35 @@ int main(int argc, char *argv[]) {
             offset_spin = drag_turn_velocity;
             spin_weight = 0.0f;
         }
-        if (drop_mode && !grab_held) drag_move_velocity = NO_SPIN;
+        // the cursor's ray reaches depth d at camera + towards_cursor * d, as the projection divides by depth
+        if (drop_mode && !grab_held && body.grabbed) release_rigid_body(&body);
         if (drop_mode && grab_held) {
-            // a window point at the body's depth spans depth over the projection scale, so the body stays under the cursor
-            float depth = fmaxf(dot(subtract(body.position, camera_position), camera_forward), MIN_GRAB_DEPTH);
-            float units_per_point = depth / RENDERER_PROJECTION_SCALE;
-            point shift = {
-                (move_right.x * turn_delta_x - camera_up.x * turn_delta_y) * units_per_point,
-                (move_right.y * turn_delta_x - camera_up.y * turn_delta_y) * units_per_point,
-                (move_right.z * turn_delta_x - camera_up.z * turn_delta_y) * units_per_point,
+            float cursor_x = 0.0f;
+            float cursor_y = 0.0f;
+            get_cursor_offset(&cursor_x, &cursor_y);
+            float across = cursor_x / RENDERER_PROJECTION_SCALE;
+            float down = cursor_y / RENDERER_PROJECTION_SCALE;
+            point towards_cursor = {
+                camera_forward.x + move_right.x * across - camera_up.x * down,
+                camera_forward.y + move_right.y * across - camera_up.y * down,
+                camera_forward.z + move_right.z * across - camera_up.z * down,
                 0.0f
             };
-            float frame_seconds = fmaxf(dt, MIN_FRAME_SECONDS);
-            drag_move_velocity.x += (shift.x / frame_seconds - drag_move_velocity.x) * drag_smoothing;
-            drag_move_velocity.y += (shift.y / frame_seconds - drag_move_velocity.y) * drag_smoothing;
-            drag_move_velocity.z += (shift.z / frame_seconds - drag_move_velocity.z) * drag_smoothing;
-            float throw_speed = vector_length(drag_move_velocity);
-            float max_throw_speed = MAX_THROW_METRES_PER_SECOND * body.units_per_metre;
-            point throw_velocity = drag_move_velocity;
-            if (throw_speed > max_throw_speed) {
-                float scale = max_throw_speed / throw_speed;
-                throw_velocity = (point){throw_velocity.x * scale, throw_velocity.y * scale, throw_velocity.z * scale, 0.0f};
+            // the grab takes the point under the cursor, or the centre of mass when the cursor misses the body
+            if (!body.grabbed) {
+                point offset = {0.0f, 0.0f, 0.0f, 0.0f};
+                float depth = pick_rigid_body(&body, loaded_mesh.triangles, loaded_mesh.triangle_count, camera_position, towards_cursor, &offset);
+                if (depth < 0.0f) depth = dot(subtract(body.position, camera_position), camera_forward);
+                grab_depth = fmaxf(depth, MIN_GRAB_DEPTH);
+                grab_offset = offset;
             }
-            point held_position = {body.position.x + shift.x, body.position.y + shift.y, body.position.z + shift.z, 1.0f};
-            hold_rigid_body(&body, held_position, throw_velocity);
+            point target = {
+                camera_position.x + towards_cursor.x * grab_depth,
+                camera_position.y + towards_cursor.y * grab_depth,
+                camera_position.z + towards_cursor.z * grab_depth,
+                1.0f
+            };
+            grab_rigid_body(&body, grab_offset, target);
         }
         if (!drop_mode && (move_across != 0.0f || move_up != 0.0f)) {
             model_handled = 1;
@@ -1201,7 +1207,7 @@ int main(int argc, char *argv[]) {
 
         // the body falls in fixed steps while the spin pauses, so returning to spin resumes the same pose
         if (drop_mode) {
-            if (!grab_held) advance_rigid_body(&body, dt);
+            advance_rigid_body(&body, dt);
             continue;
         }
 

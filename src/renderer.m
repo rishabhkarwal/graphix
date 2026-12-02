@@ -580,6 +580,21 @@ int get_left_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
     return read_mouse_drag(GLFW_MOUSE_BUTTON_LEFT, &left_drag, out_delta_x, out_delta_y);
 }
 
+// writes the cursor position in window points from the window centre, x rightwards and y downwards
+void get_cursor_offset(float *out_x, float *out_y) {
+    *out_x = 0.0f;
+    *out_y = 0.0f;
+    if (!screen) return;
+    double cursor_x = 0.0;
+    double cursor_y = 0.0;
+    int width = 0;
+    int height = 0;
+    glfwGetCursorPos(screen, &cursor_x, &cursor_y);
+    glfwGetWindowSize(screen, &width, &height);
+    *out_x = (float)(cursor_x - width * VIEWPORT_HALF_SCALE);
+    *out_y = (float)(cursor_y - height * VIEWPORT_HALF_SCALE);
+}
+
 // writes cursor delta while right mouse button is held, and returns whether it is held
 int get_right_mouse_drag_delta(float *out_delta_x, float *out_delta_y) {
     if (!out_delta_x || !out_delta_y) return 0;

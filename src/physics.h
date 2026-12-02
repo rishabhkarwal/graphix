@@ -39,6 +39,11 @@ typedef struct {
     float still_seconds;
     int sleeping;
 
+    // a held point, as an offset from the centre of mass in the body frame, pulled towards a world target by a soft spring
+    int grabbed;
+    point grab_offset;
+    point grab_target;
+
     contact contacts[MAX_CONTACTS];
     int contact_count;
     float *candidate_depths;
@@ -47,7 +52,9 @@ typedef struct {
 
 int init_rigid_body(rigid_body *body, const mesh *source, float floor_height, float units_per_metre);
 void drop_rigid_body(rigid_body *body, quaternion orientation, point angular_velocity);
-void hold_rigid_body(rigid_body *body, point position, point velocity);
+float pick_rigid_body(const rigid_body *body, const triangle *triangles, int triangle_count, point origin, point direction, point *out_grab_offset);
+void grab_rigid_body(rigid_body *body, point grab_offset, point target);
+void release_rigid_body(rigid_body *body);
 void step_rigid_body(rigid_body *body);
 void advance_rigid_body(rigid_body *body, double seconds);
 mat4 rigid_body_model_matrix(const rigid_body *body);
