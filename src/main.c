@@ -47,6 +47,65 @@ static const point RIGHT_FALLBACK = {1.0f, 0.0f, 0.0f, 0.0f};
 static const point CAMERA_CLAMP_FALLBACK = {0.0f, 0.0f, -1.0f, 0.0f};
 static const point ORIGIN_POSITION = {0.0f, 0.0f, 0.0f, 1.0f};
 
+// clears the frame and draws one mesh at the given model angles from the given camera
+static void draw_scene(
+    int gpu_mesh_id,
+    int wireframe,
+    float model_angle_x,
+    float model_angle_y,
+    float model_angle_z,
+    point camera_position,
+    point camera_forward,
+    point light_world_position
+) {
+    // wipe previous frame with solid colour
+    fill_background(BACKGROUND_RGB[0], BACKGROUND_RGB[1], BACKGROUND_RGB[2]);
+
+    // build model and camera matrices, then combine to model-to-camera
+    mat4 model_matrix = build_transform_matrix(
+        model_angle_x,
+        model_angle_y,
+        model_angle_z,
+        ORIGIN_POSITION
+    );
+    mat4 view_matrix = build_look_at_matrix(
+        camera_position,
+        (point){
+            camera_position.x + camera_forward.x,
+            camera_position.y + camera_forward.y,
+            camera_position.z + camera_forward.z,
+            1.0f
+        }
+    );
+    mat4 model_to_camera = mat4_multiply(&view_matrix, &model_matrix);
+    point light_camera_position = (point){
+        view_matrix.m[0][0] * light_world_position.x + view_matrix.m[0][1] * light_world_position.y + view_matrix.m[0][2] * light_world_position.z + view_matrix.m[0][3] * light_world_position.w,
+        view_matrix.m[1][0] * light_world_position.x + view_matrix.m[1][1] * light_world_position.y + view_matrix.m[1][2] * light_world_position.z + view_matrix.m[1][3] * light_world_position.w,
+        view_matrix.m[2][0] * light_world_position.x + view_matrix.m[2][1] * light_world_position.y + view_matrix.m[2][2] * light_world_position.z + view_matrix.m[2][3] * light_world_position.w,
+        view_matrix.m[3][0] * light_world_position.x + view_matrix.m[3][1] * light_world_position.y + view_matrix.m[3][2] * light_world_position.z + view_matrix.m[3][3] * light_world_position.w
+    };
+
+    float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
+    mat4_to_array(&model_to_camera, model_to_camera_array);
+
+    renderer_draw_mesh(
+        gpu_mesh_id,
+        model_to_camera_array,
+        ZERO_PAN_OFFSET,
+        ZERO_PAN_OFFSET,
+        light_camera_position.x,
+        light_camera_position.y,
+        light_camera_position.z,
+        wireframe,
+        FACE_BASE_RGB[0],
+        FACE_BASE_RGB[1],
+        FACE_BASE_RGB[2],
+        ACCENT_RGB[0],
+        ACCENT_RGB[1],
+        ACCENT_RGB[2]
+    );
+}
+
 // runs input and rendering for the active model
 int main(int argc, char *argv[]) {
     // fall back to a default model if none is given
@@ -218,51 +277,15 @@ int main(int argc, char *argv[]) {
         }
         camera_position.w = 1.0f;
 
-        // wipe previous frame with solid colour
-        fill_background(BACKGROUND_RGB[0], BACKGROUND_RGB[1], BACKGROUND_RGB[2]);
-
-        // build model and camera matrices, then combine to model-to-camera
-        mat4 model_matrix = build_transform_matrix(
+        draw_scene(
+            subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,
+            wireframe_view,
             model_angle_x,
             model_angle_y,
             model_angle_z,
-            ORIGIN_POSITION
-        );
-        mat4 view_matrix = build_look_at_matrix(
             camera_position,
-            (point){
-                camera_position.x + camera_forward.x,
-                camera_position.y + camera_forward.y,
-                camera_position.z + camera_forward.z,
-                1.0f
-            }
-        );
-        mat4 model_to_camera = mat4_multiply(&view_matrix, &model_matrix);
-        point light_camera_position = (point){
-            view_matrix.m[0][0] * fixed_world_light_position.x + view_matrix.m[0][1] * fixed_world_light_position.y + view_matrix.m[0][2] * fixed_world_light_position.z + view_matrix.m[0][3] * fixed_world_light_position.w,
-            view_matrix.m[1][0] * fixed_world_light_position.x + view_matrix.m[1][1] * fixed_world_light_position.y + view_matrix.m[1][2] * fixed_world_light_position.z + view_matrix.m[1][3] * fixed_world_light_position.w,
-            view_matrix.m[2][0] * fixed_world_light_position.x + view_matrix.m[2][1] * fixed_world_light_position.y + view_matrix.m[2][2] * fixed_world_light_position.z + view_matrix.m[2][3] * fixed_world_light_position.w,
-            view_matrix.m[3][0] * fixed_world_light_position.x + view_matrix.m[3][1] * fixed_world_light_position.y + view_matrix.m[3][2] * fixed_world_light_position.z + view_matrix.m[3][3] * fixed_world_light_position.w
-        };
-
-        float model_to_camera_array[MODEL_TO_CAMERA_ARRAY_SIZE];
-        mat4_to_array(&model_to_camera, model_to_camera_array);
-
-        renderer_draw_mesh(
-            subdivision_level_buffers(&subdivisions, subdivision_level)->gpu_mesh_id,
-            model_to_camera_array,
-            ZERO_PAN_OFFSET,
-            ZERO_PAN_OFFSET,
-            light_camera_position.x,
-            light_camera_position.y,
-            light_camera_position.z,
-            wireframe_view,
-            FACE_BASE_RGB[0],
-            FACE_BASE_RGB[1],
-            FACE_BASE_RGB[2],
-            ACCENT_RGB[0],
-            ACCENT_RGB[1],
-            ACCENT_RGB[2]
+            camera_forward,
+            fixed_world_light_position
         );
 
         if (autoshot_ppm_path && !autoshot_done) {
