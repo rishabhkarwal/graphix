@@ -120,7 +120,20 @@ struct trace_frame {
     uint2 size;
     uint sample_index;
     uint sample_count;
+    float2 depth_range;
+    float2 jitter;
     float2 padding;
+};
+
+// what the first hit of a pixel's ray looks like, for the denoiser
+struct primary_surface {
+    float3 position;
+    float3 normal;
+    float3 diffuse;
+    float3 specular;
+    float roughness;
+    uint instance;
+    bool hit;
 };
 
 // returns a well-mixed hash of v, after the pcg hash in jarzynski and olano 2020
@@ -212,12 +225,7 @@ static float3 light_transmittance(float3 origin, float3 direction, float distanc
 }
 
 // returns the light carried back along one camera ray through a jittered point of the pixel
-static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trace_instance *instances, instance_acceleration_structure scene, thread uint &seed) {
-    // the jitter spreads samples over the pixel, which smooths edges as they add up
-    float2 ndc = float2(
-        (float(pixel.x) + random_unit(seed)) / float(frame.size.x) * 2.0 - 1.0,
-        1.0 - (float(pixel.y) + random_unit(seed)) / float(frame.size.y) * 2.0
-    );
+static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace_instance *instances, instance_acceleration_structure scene, thread uint &seed, thread primary_surface &surface) {
     float3 origin = float3(0.0);
     float3 direction = normalize(float3(ndc * frame.pixel_to_camera, 1.0));
     float3 up = frame.up_camera.xyz;
@@ -257,6 +265,32 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
         if (dot(facing, -direction) <= 0.0) facing = outside;
         float3 albedo = instance.albedo.rgb;
 
+        if (instance.material == MATERIAL_FLOOR && instance.grid.w > 0.0) {
+            float3 object_position = float3(
+                dot(instance.camera_to_object_rows[0], float4(position, 1.0)),
+                dot(instance.camera_to_object_rows[1], float4(position, 1.0)),
+                dot(instance.camera_to_object_rows[2], float4(position, 1.0))
+            );
+            float2 cell = fract(object_position.xz / instance.grid.w + 0.5) - 0.5;
+            if (any(abs(cell) < GRID_HALF_WIDTH)) albedo = instance.grid.rgb;
+        }
+
+        if (bounce == 0) {
+            surface.hit = true;
+            surface.position = position;
+            surface.normal = facing;
+            surface.instance = hit.instance_id;
+            surface.diffuse = albedo;
+            surface.specular = float3(PLASTIC_REFLECTANCE);
+            surface.roughness = 1.0;
+            if (instance.material == MATERIAL_PLASTIC) surface.roughness = PLASTIC_ROUGHNESS;
+            if (instance.material == MATERIAL_METAL || instance.material == MATERIAL_GLASS) {
+                surface.diffuse = float3(0.0);
+                surface.specular = instance.material == MATERIAL_METAL ? albedo : float3(1.0);
+                surface.roughness = instance.material == MATERIAL_METAL ? METAL_ROUGHNESS : 0.0;
+            }
+        }
+
         if (instance.material == MATERIAL_GLASS) {
             float eta = entering ? 1.0 / GLASS_INDEX : GLASS_INDEX;
             float cos_in = min(1.0, dot(-direction, facing));
@@ -289,16 +323,6 @@ static float3 trace_path(uint2 pixel, constant trace_frame &frame, constant trac
                 sun_visible = true;
                 continue;
             }
-        }
-
-        if (instance.material == MATERIAL_FLOOR && instance.grid.w > 0.0) {
-            float3 object_position = float3(
-                dot(instance.camera_to_object_rows[0], float4(position, 1.0)),
-                dot(instance.camera_to_object_rows[1], float4(position, 1.0)),
-                dot(instance.camera_to_object_rows[2], float4(position, 1.0))
-            );
-            float2 cell = fract(object_position.xz / instance.grid.w + 0.5) - 0.5;
-            if (any(abs(cell) < GRID_HALF_WIDTH)) albedo = instance.grid.rgb;
         }
 
         // diffuse: sample the sun directly, then bounce in a cosine-weighted direction
@@ -338,24 +362,94 @@ kernel void trace_kernel(
 
     float4 total = frame.sample_index == 0 ? float4(0.0) : sum.read(pixel);
     uint pixel_seed = hash_pcg(pixel.x + frame.size.x * pixel.y);
+    primary_surface surface = {};
     for (uint i = 0; i < frame.sample_count; i++) {
         uint seed = pixel_seed ^ hash_pcg(frame.sample_index + i);
-        total += float4(trace_path(pixel, frame, instances, scene, seed), 1.0);
+        // the jitter spreads samples over the pixel, which smooths edges as they add up
+        float2 ndc = float2(
+            (float(pixel.x) + random_unit(seed)) / float(frame.size.x) * 2.0 - 1.0,
+            1.0 - (float(pixel.y) + random_unit(seed)) / float(frame.size.y) * 2.0
+        );
+        total += float4(trace_path(ndc, frame, instances, scene, seed, surface), 1.0);
     }
     sum.write(total, pixel);
 }
 
-// maps a sum of linear radiance, divided by its weight in alpha, to the display
+// returns where a camera-space point lands on the frame, in pixels from the top left
+static float2 camera_to_pixel(float3 position, constant trace_frame &frame) {
+    float2 ndc = position.xy / (position.z * frame.pixel_to_camera);
+    return float2(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * float2(frame.size);
+}
+
+// traces one moving frame for the denoiser: every sample shares the frame's jitter, and the first hit fills the guide textures
+kernel void trace_denoise_kernel(
+    uint2 pixel [[thread_position_in_grid]],
+    constant trace_frame &frame [[buffer(0)]],
+    constant trace_instance *instances [[buffer(1)]],
+    instance_acceleration_structure scene [[buffer(2)]],
+    constant float4 *motion_rows [[buffer(3)]],
+    texture2d<float, access::write> colour [[texture(0)]],
+    texture2d<float, access::write> depth [[texture(1)]],
+    texture2d<float, access::write> motion [[texture(2)]],
+    texture2d<float, access::write> normal [[texture(3)]],
+    texture2d<float, access::write> diffuse [[texture(4)]],
+    texture2d<float, access::write> specular [[texture(5)]],
+    texture2d<float, access::write> roughness [[texture(6)]]
+) {
+    if (pixel.x >= frame.size.x || pixel.y >= frame.size.y) return;
+
+    float2 ndc = float2(
+        (float(pixel.x) + 0.5 + frame.jitter.x) / float(frame.size.x) * 2.0 - 1.0,
+        1.0 - (float(pixel.y) + 0.5 + frame.jitter.y) / float(frame.size.y) * 2.0
+    );
+    uint pixel_seed = hash_pcg(pixel.x + frame.size.x * pixel.y);
+    float3 total = float3(0.0);
+    primary_surface surface = {};
+    for (uint i = 0; i < frame.sample_count; i++) {
+        uint seed = pixel_seed ^ hash_pcg(frame.sample_index + i);
+        total += trace_path(ndc, frame, instances, scene, seed, surface);
+    }
+    colour.write(float4(total / float(frame.sample_count), 1.0), pixel);
+
+    // the sky has no surface: far depth, no motion, and a white diffuse albedo so its colour passes through
+    float far_depth = 1.0;
+    float2 moved = float2(0.0);
+    float3 facing = float3(0.0, 0.0, -1.0);
+    float3 diffuse_albedo = float3(1.0);
+    float3 specular_albedo = float3(0.0);
+    float surface_roughness = 1.0;
+    if (surface.hit) {
+        float near = frame.depth_range.x;
+        float far = frame.depth_range.y;
+        far_depth = saturate(far / (far - near) * (1.0 - near / surface.position.z));
+        float4 point = float4(surface.position, 1.0);
+        uint rows = surface.instance * 3;
+        float3 previous = float3(dot(motion_rows[rows], point), dot(motion_rows[rows + 1], point), dot(motion_rows[rows + 2], point));
+        if (previous.z > near) moved = camera_to_pixel(previous, frame) - camera_to_pixel(surface.position, frame);
+        facing = surface.normal;
+        diffuse_albedo = surface.diffuse;
+        specular_albedo = surface.specular;
+        surface_roughness = surface.roughness;
+    }
+    depth.write(float4(far_depth), pixel);
+    motion.write(float4(moved, 0.0, 0.0), pixel);
+    normal.write(float4(facing, 0.0), pixel);
+    diffuse.write(float4(diffuse_albedo, 1.0), pixel);
+    specular.write(float4(specular_albedo, 1.0), pixel);
+    roughness.write(float4(surface_roughness), pixel);
+}
+
+// maps a sum of linear radiance, divided by its weight, to the display
 kernel void tone_map_kernel(
     uint2 pixel [[thread_position_in_grid]],
+    constant float &weight [[buffer(0)]],
     texture2d<float, access::read> radiance [[texture(0)]],
     texture2d<float, access::write> output [[texture(1)]]
 ) {
     if (pixel.x >= output.get_width() || pixel.y >= output.get_height()) return;
 
     // filmic curve after narkowicz 2015, then the srgb transfer the unorm drawable expects
-    float4 total = radiance.read(pixel);
-    float3 x = total.rgb / total.w;
+    float3 x = radiance.read(pixel).rgb / weight;
     float3 mapped = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
     float3 encoded = select(1.055 * pow(mapped, 1.0 / 2.4) - 0.055, mapped * 12.92, mapped <= 0.0031308);
     output.write(float4(encoded, 1.0), pixel);

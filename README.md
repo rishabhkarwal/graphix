@@ -50,3 +50,4 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 ## Requirements
 
 - macOS, with a gpu that supports metal ray tracing for path tracing
+- macOS 26 or later to build, as moving traced frames are denoised with metalfx; a gpu it does not support keeps full-size frames

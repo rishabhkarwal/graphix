@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,16 @@
 #define TRACE_NORMALS_PER_TRIANGLE 4
 // neighbours more than 60 degrees from a face keep a hard edge, so a cube stays sharp
 #define TRACE_CREASE_COSINE 0.5f
+// a moving traced frame is this many times smaller in each axis, then denoised and scaled back up
+#define DENOISE_SCALE 2
+// two changed frames in a row count as motion, so a one-off change such as a new material still accumulates
+#define DENOISE_MOVING_FRAMES 2
+// after motion stops, the last denoised frame stays on screen until the full-size sum has this many samples
+#define DENOISE_HOLD_SAMPLES 32
+#define DENOISE_JITTER_PERIOD 32
+#define HALTON_X_BASE 2
+#define HALTON_Y_BASE 3
+#define MOTION_ROWS_PER_INSTANCE 3
 #define SRGB_LINEAR_LIMIT 0.04045f
 #define SRGB_LINEAR_SLOPE 12.92f
 #define SRGB_OFFSET 0.055f
@@ -57,7 +68,16 @@
 #define TRACE_FRAME_SLOT 0
 #define TRACE_INSTANCES_SLOT 1
 #define TRACE_SCENE_SLOT 2
+#define TRACE_MOTION_SLOT 3
 #define TRACE_SUM_TEXTURE_SLOT 0
+#define DENOISE_COLOUR_TEXTURE_SLOT 0
+#define DENOISE_DEPTH_TEXTURE_SLOT 1
+#define DENOISE_MOTION_TEXTURE_SLOT 2
+#define DENOISE_NORMAL_TEXTURE_SLOT 3
+#define DENOISE_DIFFUSE_TEXTURE_SLOT 4
+#define DENOISE_SPECULAR_TEXTURE_SLOT 5
+#define DENOISE_ROUGHNESS_TEXTURE_SLOT 6
+#define TONE_MAP_WEIGHT_SLOT 0
 #define TONE_MAP_INPUT_TEXTURE_SLOT 0
 #define TONE_MAP_OUTPUT_TEXTURE_SLOT 1
 
@@ -102,6 +122,8 @@ typedef struct {
     uint32_t size[2];
     uint32_t sample_index;
     uint32_t sample_count;
+    float depth_range[2];
+    float jitter[2];
     float padding[2];
 } trace_frame;
 
@@ -156,6 +178,15 @@ static NSMutableArray<id> *meshes = nil;
 // path tracing state: the scene being gathered this frame, the last traced one and its running sum
 static id<MTLComputePipelineState> trace_pipeline = nil;
 static id<MTLComputePipelineState> tone_map_pipeline = nil;
+static id<MTLComputePipelineState> trace_denoise_pipeline = nil;
+static id<MTLFXTemporalDenoisedScaler> denoiser = nil;
+static id<MTLTexture> denoise_colour, denoise_depth, denoise_motion, denoise_normal;
+static id<MTLTexture> denoise_diffuse, denoise_specular, denoise_roughness, denoise_output;
+static int trace_changed_frames = 0;
+static uint32_t denoise_frame_index = 0;
+// the denoiser's history and its output both match the scene of the last traced frame
+static BOOL denoise_history_valid = NO;
+static BOOL denoise_output_current = NO;
 static id<MTLTexture> trace_sum_texture = nil;
 static trace_scene trace_pending;
 static trace_scene trace_previous;
@@ -236,6 +267,12 @@ static int create_render_state(void) {
         fprintf(stderr, "error: could not create the trace pipeline: %s\n", error ? error.localizedDescription.UTF8String : "no trace_kernel");
         return 0;
     }
+    id<MTLFunction> trace_denoise_function = [library newFunctionWithName:@"trace_denoise_kernel"];
+    trace_denoise_pipeline = trace_denoise_function ? [device newComputePipelineStateWithFunction:trace_denoise_function error:&error] : nil;
+    if (!trace_denoise_pipeline) {
+        fprintf(stderr, "error: could not create the denoise trace pipeline: %s\n", error ? error.localizedDescription.UTF8String : "no trace_denoise_kernel");
+        return 0;
+    }
     id<MTLFunction> tone_map_function = [library newFunctionWithName:@"tone_map_kernel"];
     tone_map_pipeline = tone_map_function ? [device newComputePipelineStateWithFunction:tone_map_function error:&error] : nil;
     if (!tone_map_pipeline) {
@@ -243,6 +280,71 @@ static int create_render_state(void) {
         return 0;
     }
     return 1;
+}
+
+// returns a private texture the gpu can read and write, or nil
+static id<MTLTexture> new_gpu_texture(MTLPixelFormat format, NSUInteger width, NSUInteger height, MTLTextureUsage usage) {
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
+    descriptor.usage = usage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    descriptor.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:descriptor];
+}
+
+// creates the metalfx denoiser and its textures for a framebuffer, or leaves tracing at full size where metalfx cannot denoise
+static void create_denoiser(NSUInteger width, NSUInteger height) {
+    if (![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]) {
+        fprintf(stderr, "note: metalfx cannot denoise on this gpu, so moving traced frames stay at full size\n");
+        return;
+    }
+    NSUInteger input_width = (width + DENOISE_SCALE - 1) / DENOISE_SCALE;
+    NSUInteger input_height = (height + DENOISE_SCALE - 1) / DENOISE_SCALE;
+    MTLFXTemporalDenoisedScalerDescriptor *descriptor = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
+    descriptor.colorTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.depthTextureFormat = MTLPixelFormatR32Float;
+    descriptor.motionTextureFormat = MTLPixelFormatRG16Float;
+    descriptor.normalTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.roughnessTextureFormat = MTLPixelFormatR16Float;
+    descriptor.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    descriptor.inputWidth = input_width;
+    descriptor.inputHeight = input_height;
+    descriptor.outputWidth = width;
+    descriptor.outputHeight = height;
+    id<MTLFXTemporalDenoisedScaler> scaler = [descriptor newTemporalDenoisedScalerWithDevice:device];
+    if (!scaler) {
+        fprintf(stderr, "error: could not create the metalfx denoiser, so moving traced frames stay at full size\n");
+        return;
+    }
+
+    denoise_colour = new_gpu_texture(MTLPixelFormatRGBA16Float, input_width, input_height, scaler.colorTextureUsage);
+    denoise_depth = new_gpu_texture(MTLPixelFormatR32Float, input_width, input_height, scaler.depthTextureUsage);
+    denoise_motion = new_gpu_texture(MTLPixelFormatRG16Float, input_width, input_height, scaler.motionTextureUsage);
+    denoise_normal = new_gpu_texture(MTLPixelFormatRGBA16Float, input_width, input_height, scaler.normalTextureUsage);
+    denoise_diffuse = new_gpu_texture(MTLPixelFormatRGBA16Float, input_width, input_height, scaler.diffuseAlbedoTextureUsage);
+    denoise_specular = new_gpu_texture(MTLPixelFormatRGBA16Float, input_width, input_height, scaler.specularAlbedoTextureUsage);
+    denoise_roughness = new_gpu_texture(MTLPixelFormatR16Float, input_width, input_height, scaler.roughnessTextureUsage);
+    denoise_output = new_gpu_texture(MTLPixelFormatRGBA16Float, width, height, scaler.outputTextureUsage);
+    if (!denoise_colour || !denoise_depth || !denoise_motion || !denoise_normal
+        || !denoise_diffuse || !denoise_specular || !denoise_roughness || !denoise_output) {
+        fprintf(stderr, "error: could not create %lux%lu denoiser textures, so moving traced frames stay at full size\n",
+            (unsigned long)input_width, (unsigned long)input_height);
+        return;
+    }
+    scaler.colorTexture = denoise_colour;
+    scaler.depthTexture = denoise_depth;
+    scaler.motionTexture = denoise_motion;
+    scaler.normalTexture = denoise_normal;
+    scaler.diffuseAlbedoTexture = denoise_diffuse;
+    scaler.specularAlbedoTexture = denoise_specular;
+    scaler.roughnessTexture = denoise_roughness;
+    scaler.outputTexture = denoise_output;
+    // motion is written in input pixels, and depth grows away from the camera
+    scaler.motionVectorScaleX = 1.0f;
+    scaler.motionVectorScaleY = 1.0f;
+    scaler.depthReversed = NO;
+    scaler.preExposure = 1.0f;
+    denoiser = scaler;
 }
 
 // writes the unit face normal of one triangle, or +z for a degenerate one
@@ -340,6 +442,7 @@ int init_renderer(int width, int height, const char *title) {
             fprintf(stderr, "error: could not create a %dx%d trace buffer\n", framebuffer_width, framebuffer_height);
             return 0;
         }
+        if (device.supportsRaytracing) create_denoiser((NSUInteger)framebuffer_width, (NSUInteger)framebuffer_height);
         for (int i = 0; i < MAX_DRAWABLES_IN_FLIGHT; i++) {
             trace_descriptor_buffers[i] = [device newBufferWithLength:MAX_TRACE_INSTANCES * sizeof(MTLAccelerationStructureInstanceDescriptor)
                 options:MTLResourceStorageModeShared];
@@ -380,6 +483,10 @@ void quit_renderer(void) {
         depth_stencil_texture = nil;
         trace_pipeline = nil;
         tone_map_pipeline = nil;
+        trace_denoise_pipeline = nil;
+        denoiser = nil;
+        denoise_colour = denoise_depth = denoise_motion = denoise_normal = nil;
+        denoise_diffuse = denoise_specular = denoise_roughness = denoise_output = nil;
         trace_sum_texture = nil;
         for (int i = 0; i < MAX_DRAWABLES_IN_FLIGHT; i++) {
             trace_descriptor_buffers[i] = nil;
@@ -942,6 +1049,59 @@ static id<MTLAccelerationStructure> mesh_acceleration(gpu_mesh *mesh) {
 }
 
 // traces the scene gathered since the last call into the frame, lit by a small sun at the camera-space light position
+// returns the radical inverse of index in base, a low-discrepancy value in [0, 1)
+static float halton(uint32_t index, uint32_t base) {
+    float value = 0.0f;
+    float digit_scale = 1.0f / (float)base;
+    for (uint32_t i = index; i > 0; i /= base) {
+        value += (float)(i % base) * digit_scale;
+        digit_scale /= (float)base;
+    }
+    return value;
+}
+
+// writes, per instance, the rows that take a point from this frame's camera space to where it was last frame
+static void write_motion_rows(const trace_scene *now, const trace_scene *before, float rows[][4]) {
+    // a changed instance list has no last frame to point back to, so its points stay still
+    BOOL same_instances = before->instance_count == now->instance_count
+        && memcmp(before->mesh_ids, now->mesh_ids, sizeof(now->mesh_ids)) == 0;
+    for (int i = 0; i < now->instance_count; i++) {
+        const MTLPackedFloat4x3 *previous = same_instances ? &before->transforms[i] : &now->transforms[i];
+        const trace_instance *instance = &now->instances[i];
+        for (int r = 0; r < MOTION_ROWS_PER_INSTANCE; r++) {
+            float *row = rows[i * MOTION_ROWS_PER_INSTANCE + r];
+            for (int c = 0; c < 4; c++) {
+                float value = c == 3 ? previous->columns[3].elements[r] : 0.0f;
+                for (int k = 0; k < 3; k++) value += previous->columns[k].elements[r] * instance->camera_to_object_rows[k][c];
+                row[c] = value;
+            }
+        }
+    }
+}
+
+// returns the projection the denoiser assumes, matching the trace's rays and the depth it writes
+static simd_float4x4 trace_view_to_clip(const trace_frame *frame) {
+    float near = frame->depth_range[0];
+    float far = frame->depth_range[1];
+    simd_float4x4 clip = {0};
+    clip.columns[0][0] = 1.0f / frame->pixel_to_camera[0];
+    clip.columns[1][1] = 1.0f / frame->pixel_to_camera[1];
+    clip.columns[2][2] = far / (far - near);
+    clip.columns[2][3] = 1.0f;
+    clip.columns[3][2] = -near * far / (far - near);
+    return clip;
+}
+
+// maps a radiance texture, divided by weight, onto the drawable
+static void encode_tone_map(id<MTLComputeCommandEncoder> encoder, id<MTLTexture> radiance, float weight, id<MTLTexture> output) {
+    [encoder setComputePipelineState:tone_map_pipeline];
+    [encoder setBytes:&weight length:sizeof(weight) atIndex:TONE_MAP_WEIGHT_SLOT];
+    [encoder setTexture:radiance atIndex:TONE_MAP_INPUT_TEXTURE_SLOT];
+    [encoder setTexture:output atIndex:TONE_MAP_OUTPUT_TEXTURE_SLOT];
+    [encoder dispatchThreads:MTLSizeMake(output.width, output.height, 1)
+        threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
+}
+
 int renderer_trace_frame(float light_camera_x, float light_camera_y, float light_camera_z, float up_camera_x, float up_camera_y, float up_camera_z) {
     @autoreleasepool {
         trace_scene scene = trace_pending;
@@ -974,8 +1134,16 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
             [normal_buffers addObject:mesh->trace_normals];
         }
 
-        if (memcmp(&scene, &trace_previous, sizeof(scene)) != 0) trace_sample_index = 0;
+        BOOL changed = memcmp(&scene, &trace_previous, sizeof(scene)) != 0;
+        float motion_rows[MAX_TRACE_INSTANCES * MOTION_ROWS_PER_INSTANCE][4];
+        write_motion_rows(&scene, &trace_previous, motion_rows);
         trace_previous = scene;
+        trace_changed_frames = changed ? trace_changed_frames + 1 : 0;
+        BOOL denoise = denoiser && trace_changed_frames >= DENOISE_MOVING_FRAMES;
+        if (changed) {
+            trace_sample_index = 0;
+            if (!denoise) denoise_output_current = NO;
+        }
 
         dispatch_semaphore_wait(trace_slots_free, DISPATCH_TIME_FOREVER);
         trace_slot = (trace_slot + 1) % MAX_DRAWABLES_IN_FLIGHT;
@@ -1032,14 +1200,12 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.up_camera[2] = up_camera_z;
         frame.pixel_to_camera[0] = screen_width * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
         frame.pixel_to_camera[1] = screen_height * VIEWPORT_HALF_SCALE / RENDER_PROJECTION_SCALE;
-        frame.size[0] = (uint32_t)output.width;
-        frame.size[1] = (uint32_t)output.height;
-        frame.sample_index = trace_sample_index;
+        frame.depth_range[0] = RENDER_NEAR_DEPTH;
+        frame.depth_range[1] = RENDER_FAR_DEPTH;
         frame.sample_count = TRACE_SAMPLES_PER_FRAME;
+        MTLSize group = MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1);
 
         id<MTLComputeCommandEncoder> trace = [frame_commands computeCommandEncoder];
-        [trace setComputePipelineState:trace_pipeline];
-        [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
         [trace setBytes:scene.instances length:sizeof(trace_instance) * (size_t)scene.instance_count atIndex:TRACE_INSTANCES_SLOT];
         [trace setAccelerationStructure:trace_scenes[trace_slot] atBufferIndex:TRACE_SCENE_SLOT];
         // the scene reaches the mesh structures and normals only through addresses, so they must be made resident here
@@ -1047,17 +1213,62 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
             [trace useResource:structures[i] usage:MTLResourceUsageRead];
             [trace useResource:normal_buffers[i] usage:MTLResourceUsageRead];
         }
-        [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
-        [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1)
-            threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
-        [trace setComputePipelineState:tone_map_pipeline];
-        [trace setTexture:trace_sum_texture atIndex:TONE_MAP_INPUT_TEXTURE_SLOT];
-        [trace setTexture:output atIndex:TONE_MAP_OUTPUT_TEXTURE_SLOT];
-        [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1)
-            threadsPerThreadgroup:MTLSizeMake(TRACE_THREADGROUP_SIDE, TRACE_THREADGROUP_SIDE, 1)];
-        [trace endEncoding];
 
+        if (denoise) {
+            uint32_t jitter_index = denoise_frame_index % DENOISE_JITTER_PERIOD + 1;
+            frame.size[0] = (uint32_t)denoise_colour.width;
+            frame.size[1] = (uint32_t)denoise_colour.height;
+            frame.sample_index = denoise_frame_index * TRACE_SAMPLES_PER_FRAME;
+            frame.jitter[0] = halton(jitter_index, HALTON_X_BASE) - 0.5f;
+            frame.jitter[1] = halton(jitter_index, HALTON_Y_BASE) - 0.5f;
+            [trace setComputePipelineState:trace_denoise_pipeline];
+            [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
+            [trace setBytes:motion_rows length:sizeof(motion_rows[0]) * MOTION_ROWS_PER_INSTANCE * (size_t)scene.instance_count atIndex:TRACE_MOTION_SLOT];
+            [trace setTexture:denoise_colour atIndex:DENOISE_COLOUR_TEXTURE_SLOT];
+            [trace setTexture:denoise_depth atIndex:DENOISE_DEPTH_TEXTURE_SLOT];
+            [trace setTexture:denoise_motion atIndex:DENOISE_MOTION_TEXTURE_SLOT];
+            [trace setTexture:denoise_normal atIndex:DENOISE_NORMAL_TEXTURE_SLOT];
+            [trace setTexture:denoise_diffuse atIndex:DENOISE_DIFFUSE_TEXTURE_SLOT];
+            [trace setTexture:denoise_specular atIndex:DENOISE_SPECULAR_TEXTURE_SLOT];
+            [trace setTexture:denoise_roughness atIndex:DENOISE_ROUGHNESS_TEXTURE_SLOT];
+            [trace dispatchThreads:MTLSizeMake(denoise_colour.width, denoise_colour.height, 1) threadsPerThreadgroup:group];
+            [trace endEncoding];
+
+            // metalfx takes the jitter as the pixel centre's offset from the sample, the opposite sign to ours
+            denoiser.jitterOffsetX = -frame.jitter[0];
+            denoiser.jitterOffsetY = -frame.jitter[1];
+            denoiser.shouldResetHistory = !denoise_history_valid;
+            denoiser.worldToViewMatrix = matrix_identity_float4x4;
+            denoiser.viewToClipMatrix = trace_view_to_clip(&frame);
+            [denoiser encodeToCommandBuffer:frame_commands];
+            denoise_history_valid = YES;
+            denoise_output_current = YES;
+            denoise_frame_index++;
+
+            id<MTLComputeCommandEncoder> tone_map = [frame_commands computeCommandEncoder];
+            encode_tone_map(tone_map, denoise_output, 1.0f, output);
+            [tone_map endEncoding];
+            return 0;
+        }
+
+        denoise_history_valid = NO;
+        frame.size[0] = (uint32_t)output.width;
+        frame.size[1] = (uint32_t)output.height;
+        frame.sample_index = trace_sample_index;
+        [trace setComputePipelineState:trace_pipeline];
+        [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
+        [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
+        [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1) threadsPerThreadgroup:group];
         trace_sample_index += TRACE_SAMPLES_PER_FRAME;
+
+        // a few samples are noisier than the denoised frame of the same still scene, so that frame stays up until the sum overtakes it
+        if (denoise_output_current && trace_sample_index < DENOISE_HOLD_SAMPLES) {
+            encode_tone_map(trace, denoise_output, 1.0f, output);
+        } else {
+            denoise_output_current = NO;
+            encode_tone_map(trace, trace_sum_texture, (float)trace_sample_index, output);
+        }
+        [trace endEncoding];
         return (int)trace_sample_index;
     }
 }
