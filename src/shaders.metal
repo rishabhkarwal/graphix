@@ -203,6 +203,15 @@ static float fresnel_schlick(float cos_theta, float f0) {
     return f0 + (1.0 - f0) * m * m * m * m * m;
 }
 
+// returns the direction leaving glass about a normal, reflected or refracted by chance in fresnel proportion
+static float3 glass_scatter(float3 direction, float3 normal, float eta, thread uint &seed, thread bool &reflected) {
+    float cos_in = min(1.0, dot(-direction, normal));
+    float3 refracted = refract(direction, normal, eta);
+    float reflectance = length_squared(refracted) == 0.0 ? 1.0 : fresnel_schlick(cos_in, PLASTIC_REFLECTANCE);
+    reflected = random_unit(seed) < reflectance;
+    return reflected ? reflect(direction, normal) : normalize(refracted);
+}
+
 // returns the sky seen along a camera-space direction, without the sun
 static float3 sky_radiance(float3 direction, float3 up) {
     float height = dot(direction, up);
@@ -323,13 +332,11 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
 
         if (instance.material == MATERIAL_GLASS) {
             float eta = entering ? 1.0 / GLASS_INDEX : GLASS_INDEX;
-            float cos_in = min(1.0, dot(-direction, facing));
-            float3 refracted = refract(direction, facing, eta);
-            float reflectance = length_squared(refracted) == 0.0 ? 1.0 : fresnel_schlick(cos_in, PLASTIC_REFLECTANCE);
-            bool reflected = random_unit(seed) < reflectance;
-            direction = reflected ? reflect(direction, facing) : normalize(refracted);
-            // a smoothed normal can send the ray to the wrong side of the true face, which no real surface does
-            if ((dot(direction, outside) > 0.0) != reflected) break;
+            bool reflected;
+            float3 next = glass_scatter(direction, facing, eta, seed, reflected);
+            // a smoothed normal can send the ray to the wrong side of the true face, so that bounce uses the true face instead of ending dark
+            if ((dot(next, outside) > 0.0) != reflected) next = glass_scatter(direction, outside, eta, seed, reflected);
+            direction = next;
             if (!reflected && entering) throughput *= albedo;
             origin = position;
             continue;
