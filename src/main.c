@@ -35,6 +35,8 @@
 #define PI 3.14159265359f
 #define TAU (2.0f * PI)
 
+// every model is scaled to this radius, so the camera, floor and physics see one size whatever units the file uses
+#define MODEL_RADIUS 2.0f
 #define MIN_CAMERA_DISTANCE_PADDING 0.1f
 #define MIN_CAMERA_ORBIT_DISTANCE 8.0f
 // the camera moves at most this many default view distances from the model
@@ -762,8 +764,9 @@ int main(int argc, char *argv[]) {
     mesh loaded_mesh = load_obj(model_filepath);
     if (!loaded_mesh.point_count) return 1;
 
-    // standardise position
+    // standardise position and size
     centre(&loaded_mesh);
+    scale_to_radius(&loaded_mesh, MODEL_RADIUS);
 
     // keep the camera outside the model bounds to avoid near-plane warping artifacts
     float model_radius = compute_mesh_radius(&loaded_mesh);

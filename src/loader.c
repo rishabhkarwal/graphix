@@ -1,4 +1,5 @@
 #include "loader.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,6 +178,25 @@ void centre(mesh *m) {
         m->points[i].x -= centre_x;
         m->points[i].y -= centre_y;
         m->points[i].z -= centre_z;
+    }
+}
+
+// scales mesh points about the origin so the farthest lies at the given radius
+void scale_to_radius(mesh *m, float radius) {
+    float max_radius_squared = 0.0f;
+    for (int i = 0; i < m->point_count; i++) {
+        point p = m->points[i];
+        float radius_squared = p.x * p.x + p.y * p.y + p.z * p.z;
+        if (radius_squared > max_radius_squared) max_radius_squared = radius_squared;
+    }
+    // a mesh with every point at the origin has no size to scale
+    if (max_radius_squared == 0.0f) return;
+
+    float scale = radius / sqrtf(max_radius_squared);
+    for (int i = 0; i < m->point_count; i++) {
+        m->points[i].x *= scale;
+        m->points[i].y *= scale;
+        m->points[i].z *= scale;
     }
 }
 
