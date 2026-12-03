@@ -102,7 +102,6 @@ constant float METAL_ROUGHNESS = 0.18;
 constant float GRID_HALF_WIDTH = 0.015;
 // light arriving from the whole sun on a surface facing it, so its size changes only how soft shadows are
 constant float SUN_IRRADIANCE = 4.0;
-constant float SAMPLE_CLAMP = 16.0;
 // after a diffuse bounce a mirror path can only find the sun by chance, so it sees a wider, dimmer sun with the same irradiance
 constant float CAUSTIC_SUN_HALF_ANGLE = 0.4;
 constant float3 SKY_ZENITH = float3(0.30, 0.36, 0.45);
@@ -133,7 +132,9 @@ struct trace_frame {
     uint sample_count;
     float2 depth_range;
     float2 jitter;
-    float2 padding;
+    // the brightest one sample may be, lower while moving, as no later samples average a speck away
+    float sample_clamp;
+    float padding;
     // rgb, and w above zero when camera rays that miss show it instead of the sky
     float4 backdrop;
 };
@@ -377,7 +378,7 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
     }
 
     // rare paths that find the sun through glass are clamped, so one sample cannot leave a bright speck
-    return mix(min(radiance, float3(SAMPLE_CLAMP)), horizon, floor_fade);
+    return mix(min(radiance, float3(frame.sample_clamp)), horizon, floor_fade);
 }
 
 // adds the frame's samples for one pixel to its running sum

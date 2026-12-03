@@ -37,6 +37,9 @@
 #define SHADER_LIBRARY_PATH "graphix.metallib"
 #define MAX_TRACE_INSTANCES 8
 #define TRACE_SAMPLES_PER_FRAME 4
+// one sample's radiance cap; a lit white surface is about 1.3, so the moving cap cuts the specks of rare paths through glass to the sun
+#define TRACE_SAMPLE_CLAMP 16.0f
+#define TRACE_MOVING_SAMPLE_CLAMP 2.0f
 // a still view stops tracing at this many samples per pixel, so a converged frame leaves the gpu idle
 #define TRACE_STILL_SAMPLE_LIMIT 1024
 // the traced view runs the gpu for at most this share of the time, so the window server keeps gpu time to draw the desktop
@@ -129,7 +132,8 @@ typedef struct {
     uint32_t sample_count;
     float depth_range[2];
     float jitter[2];
-    float padding[2];
+    float sample_clamp;
+    float padding;
     float backdrop[4];
 } trace_frame;
 
@@ -1339,6 +1343,7 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.depth_range[0] = RENDER_NEAR_DEPTH;
         frame.depth_range[1] = RENDERER_FAR_DEPTH;
         frame.sample_count = TRACE_SAMPLES_PER_FRAME;
+        frame.sample_clamp = TRACE_SAMPLE_CLAMP;
         frame.backdrop[0] = srgb_to_linear(background_rgb[0]);
         frame.backdrop[1] = srgb_to_linear(background_rgb[1]);
         frame.backdrop[2] = srgb_to_linear(background_rgb[2]);
@@ -1395,6 +1400,7 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.size[0] = (uint32_t)output.width;
         frame.size[1] = (uint32_t)output.height;
         frame.sample_index = trace_sample_index;
+        if (changed && !trace_snapshot) frame.sample_clamp = TRACE_MOVING_SAMPLE_CLAMP;
         [trace setComputePipelineState:trace_pipeline];
         [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
         [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
