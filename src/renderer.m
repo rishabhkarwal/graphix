@@ -1268,7 +1268,12 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         write_motion_rows(&scene, &trace_previous, motion_rows);
         trace_previous = scene;
         trace_changed_frames = changed ? trace_changed_frames + 1 : 0;
-        BOOL denoise = denoiser && trace_changed_frames >= DENOISE_MOVING_FRAMES;
+        // the denoiser blurs refraction into a frosted look, so moving glass shows raw full-size samples instead
+        BOOL has_glass = NO;
+        for (int i = 0; i < scene.instance_count; i++) {
+            if (scene.instances[i].material == RENDERER_MATERIAL_GLASS) has_glass = YES;
+        }
+        BOOL denoise = denoiser && !has_glass && trace_changed_frames >= DENOISE_MOVING_FRAMES;
         if (changed) {
             trace_sample_index = 0;
             if (!denoise) denoise_output_current = NO;
