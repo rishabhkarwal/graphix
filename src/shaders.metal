@@ -338,6 +338,8 @@ static float3 trace_path(float2 ndc, constant trace_frame &frame, constant trace
             if ((dot(next, outside) > 0.0) != reflected) next = glass_scatter(direction, outside, eta, seed, reflected);
             direction = next;
             if (!reflected && entering) throughput *= albedo;
+            // a path still bouncing through glass at the last bounce would end black, so it takes the sky along its way out instead
+            if (bounce == MAX_BOUNCES - 1) radiance += throughput * sky_radiance(direction, up);
             origin = position;
             continue;
         }
