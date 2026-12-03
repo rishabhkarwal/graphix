@@ -37,6 +37,12 @@
 
 #define MIN_CAMERA_DISTANCE_PADDING 0.1f
 #define MIN_CAMERA_ORBIT_DISTANCE 8.0f
+// the camera moves at most this many default view distances from the model
+#define MAX_CAMERA_DISTANCE_FACTOR 4.0f
+// and keeps the model within this share of the far depth, so the floor beneath it has not yet faded out
+#define MAX_CAMERA_FAR_FRACTION 0.5f
+// the drop camera stays this far above the floor, beyond the near plane, so it never sees under the world
+#define CAMERA_FLOOR_CLEARANCE_RADII 0.1f
 #define LIGHT_DISTANCE_OFFSET 0.5f
 
 #define INITIAL_MODEL_ANGLE_X 0.5f
@@ -582,6 +588,12 @@ static point spin_angular_velocity(float angle_x, float angle_y, float angle_z) 
     return (point){turn.x * scale, turn.y * scale, turn.z * scale, 0.0f};
 }
 
+// returns how far the camera may move from the model, a few default view distances but within reach of the far depth
+static float maximum_camera_distance(float default_distance, float model_radius) {
+    float far_limit = RENDERER_FAR_DEPTH * MAX_CAMERA_FAR_FRACTION - model_radius;
+    return fmaxf(default_distance, fminf(default_distance * MAX_CAMERA_DISTANCE_FACTOR, far_limit));
+}
+
 // returns the drop mode camera position, pitched down at a point below the model centre
 static point drop_camera_position(float model_radius) {
     float distance = DROP_CAMERA_DISTANCE_RADII * model_radius;
@@ -837,6 +849,9 @@ int main(int argc, char *argv[]) {
         fade_end
     };
     point drop_camera_default = drop_camera_position(model_radius);
+    float spin_camera_reach = maximum_camera_distance(camera_orbit_distance, model_radius);
+    float drop_camera_reach = maximum_camera_distance(vector_length(drop_camera_default), model_radius);
+    float camera_floor_height = floor_height + CAMERA_FLOOR_CLEARANCE_RADII * model_radius;
     int drop_mode = 0;
     int was_p_down = 0;
     point followed_body_position = ORIGIN_POSITION;
@@ -1154,6 +1169,16 @@ int main(int argc, char *argv[]) {
             camera_position.y = model_centre.y + from_model.y * minimum_camera_distance;
             camera_position.z = model_centre.z + from_model.z * minimum_camera_distance;
         }
+        // a zoom or move out stops at the reach, and the drop camera stops at the floor, which wins over the model clearance
+        float camera_reach = drop_mode ? drop_camera_reach : spin_camera_reach;
+        from_model = subtract(camera_position, model_centre);
+        if (vector_length(from_model) > camera_reach) {
+            from_model = normalise_vector(from_model, CAMERA_CLAMP_FALLBACK);
+            camera_position.x = model_centre.x + from_model.x * camera_reach;
+            camera_position.y = model_centre.y + from_model.y * camera_reach;
+            camera_position.z = model_centre.z + from_model.z * camera_reach;
+        }
+        if (drop_mode && camera_position.y < camera_floor_height) camera_position.y = camera_floor_height;
         camera_position.w = 1.0f;
 
         mat4 model_matrix = drop_mode

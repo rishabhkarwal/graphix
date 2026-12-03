@@ -39,9 +39,9 @@ make bench MODEL=<model>   # times builds and frames per subdivision level to va
 | <kbd>M</kbd> | Cycle traced material: matte, plastic, metal, glass |
 | <kbd>C</kbd> | Cycle traced colour: grey, red, blue, gold, green |
 | <kbd>Shift</kbd> + <kbd>C</kbd> | Pick any traced colour in the colour panel |
-| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space |
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>Q</kbd> <kbd>E</kbd> | Move camera in space, up to four default view distances from the model and, in drop mode, no lower than the floor |
 | <kbd>Left click</kbd> + drag | Pan camera |
-| Scroll | Zoom in/out |
+| Scroll | Zoom in/out, within the same limits |
 | Right click + drag, or <kbd>Shift</kbd> + left click + drag | Grab and turn the model; let go mid-drag to fling it, and it settles back into its spin |
 | Right click + drag, or <kbd>Shift</kbd> + left click + drag, in drop mode | Pick the body up by the point under the cursor, so it hangs, tilts and swings; let go and it carries on with the motion it had |
 | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the model across the view |
