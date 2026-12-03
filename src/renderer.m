@@ -37,6 +37,8 @@
 #define SHADER_LIBRARY_PATH "graphix.metallib"
 #define MAX_TRACE_INSTANCES 8
 #define TRACE_SAMPLES_PER_FRAME 4
+// a moving frame without the denoiser is replaced by the next, so it takes fewer samples to keep motion smooth
+#define TRACE_MOVING_SAMPLES_PER_FRAME 2
 // one sample's radiance cap; a lit white surface is about 1.3, so the moving cap cuts the specks of rare paths through glass to the sun
 #define TRACE_SAMPLE_CLAMP 16.0f
 #define TRACE_MOVING_SAMPLE_CLAMP 2.0f
@@ -1400,12 +1402,15 @@ int renderer_trace_frame(float light_camera_x, float light_camera_y, float light
         frame.size[0] = (uint32_t)output.width;
         frame.size[1] = (uint32_t)output.height;
         frame.sample_index = trace_sample_index;
-        if (changed && !trace_snapshot) frame.sample_clamp = TRACE_MOVING_SAMPLE_CLAMP;
+        if (changed && !trace_snapshot) {
+            frame.sample_count = TRACE_MOVING_SAMPLES_PER_FRAME;
+            frame.sample_clamp = TRACE_MOVING_SAMPLE_CLAMP;
+        }
         [trace setComputePipelineState:trace_pipeline];
         [trace setBytes:&frame length:sizeof(frame) atIndex:TRACE_FRAME_SLOT];
         [trace setTexture:trace_sum_texture atIndex:TRACE_SUM_TEXTURE_SLOT];
         [trace dispatchThreads:MTLSizeMake(output.width, output.height, 1) threadsPerThreadgroup:group];
-        trace_sample_index += TRACE_SAMPLES_PER_FRAME;
+        trace_sample_index += frame.sample_count;
 
         // a few samples are noisier than the denoised frame of the same still scene, so that frame stays up until the sum overtakes it
         if (denoise_output_current && trace_sample_index < DENOISE_HOLD_SAMPLES) {
